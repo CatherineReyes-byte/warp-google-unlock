@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  WARP 一键脚本 v2.3 —— Cloudflare 官方客户端 + 精准动态分流
+#  WARP 一键脚本 v2.4 —— Cloudflare 官方客户端 + 精准动态分流
+#
+#  v2.4 变更:
+#    - 修复 Gemini 一直无法切到 WARP: 旧版仅在页面恰好含"45631641,null,false"时才判受限,
+#      页面壳正常被误判"可用"/含 recaptcha 字样被误判"验证码" => 永不切换。
+#      现改为: 正向标记/负向标记/页面壳三态判定 + 差分检测(直连 vs WARP 出口对照)。
+#    - gzip 截断容错、同意页 Cookie、WARP 代理未就绪时 2 分钟快速重试(不再空等 30~60 分钟)
+#    - 修复 IP 缓存被 tee 截断的竞态; 增加解析轮数提高 Gemini IP 覆盖率
+#    - 开机自启动(warp autostart on|off|status)
+#    - Endpoint 轮换成功后可自动重启 Ubuntu(ENDPOINT_SWITCH_ACTION=reboot|restart|none, 含防重启死循环保护)
+#    - 新增 warp gemini-debug / gemini-on / gemini-off / reboot-status / cancel-reboot
 #
 #  设计原则:
 #    1. 非 Google 系 (extra.list): 完整保留原版解析机制 + WARP_GOOGLE(redsocks) +
@@ -36,7 +46,7 @@ show_banner() {
     [ -t 1 ] && clear
     echo -e "${CYAN}"
     echo "╔══════════════════════════════════════════════════════╗"
-    echo "║   WARP 一键脚本 v2.3 - Gemini 直连优先 & 精准动态分流  ║"
+    echo "║   WARP 一键脚本 v2.4 - Gemini 直连优先 & 精准动态分流  ║"
     echo "║   extra.list 稳定保留 · 防竞态锁 · 游标轮换 · 随机检测 ║"
     echo "╚══════════════════════════════════════════════════════╝"
     echo -e "${NC}"
@@ -460,6 +470,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import zlib
 
 CONF_DIR = "/etc/warp-google"
 CONF_FILE = os.path.join(CONF_DIR, "warp-google.conf")
@@ -472,6 +483,7 @@ CHECK_LOCK_FILE = os.path.join(STATE_DIR, "gemini-check.lock")
 STATE_LOCK_FILE = os.path.join(STATE_DIR, "gemini-state.lock")
 LOG_DIR = "/var/log/warp-google"
 LOG_FILE = os.path.join(LOG_DIR, "gemini.log")
+REBOOT_HISTORY_FILE = os.path.join(CONF_DIR, "reboot-history.json")
 ENGINE = "/usr/local/bin/warp-google"
 
 SO_MARK = 36
@@ -498,7 +510,12 @@ GEO_BLOCK_PHRASES = (
     "45631641,null,false",
 )
 
+FLAG_POS = "45631641,null,true"
+FLAG_NEG = "45631641,null,false"
+MAX_BODY = 2 * 1024 * 1024
+
 STOP_REQUESTED = False
+ROUND_WAIT = 0
 
 
 def load_conf():
@@ -510,6 +527,14 @@ def load_conf():
         "MAX_INTERVAL": 3600,
         "MAX_ENDPOINT_TRIES": 5,
         "ENDPOINT_RETRY_SLEEP": 5,
+        "DIFFERENTIAL_DETECT": 1,
+        "RETRY_INTERVAL": 120,
+        "MAX_QUICK_RETRIES": 5,
+        "BOOT_WAIT_PROXY": 120,
+        "ENDPOINT_SWITCH_ACTION": "reboot",
+        "REBOOT_DELAY_SEC": 60,
+        "REBOOT_MIN_INTERVAL": 21600,
+        "REBOOT_MAX_PER_DAY": 2,
     }
     if os.path.exists(CONF_FILE):
         with open(CONF_FILE, "r", encoding="utf-8", errors="ignore") as f:
@@ -521,11 +546,16 @@ def load_conf():
                 k = k.strip()
                 v = v.strip().strip('"').strip("'")
                 if k in ("PROXY_PORT", "SNI_PORT", "MIN_INTERVAL", "MAX_INTERVAL",
-                         "MAX_ENDPOINT_TRIES", "ENDPOINT_RETRY_SLEEP"):
+                         "MAX_ENDPOINT_TRIES", "ENDPOINT_RETRY_SLEEP", "DIFFERENTIAL_DETECT",
+                         "RETRY_INTERVAL", "MAX_QUICK_RETRIES", "BOOT_WAIT_PROXY",
+                         "REBOOT_DELAY_SEC", "REBOOT_MIN_INTERVAL", "REBOOT_MAX_PER_DAY"):
                     try:
                         cfg[k] = int(v)
                     except ValueError:
                         pass
+                elif k == "ENDPOINT_SWITCH_ACTION":
+                    if v.lower() in ("reboot", "restart", "none"):
+                        cfg[k] = v.lower()
                 elif k == "DIRECT_MARK":
                     try:
                         cfg[k] = int(v, 0)
@@ -535,6 +565,8 @@ def load_conf():
 
 
 CFG = load_conf()
+if CFG["MAX_INTERVAL"] < CFG["MIN_INTERVAL"]:
+    CFG["MAX_INTERVAL"] = CFG["MIN_INTERVAL"]
 
 
 def setup_logger():
@@ -581,6 +613,9 @@ def default_state():
         "last_direct_result": {},
         "last_warp_result": {},
         "last_error": "",
+        "quick_retries": 0,
+        "flag_marker_ok": False,
+        "endpoint_switched": {},
     }
 
 
@@ -705,6 +740,33 @@ class CustomHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
+def read_body(resp):
+    """读取响应体(最多 MAX_BODY)。中途断开时保留已收到的部分,而不是整体丢弃。"""
+    chunks, total = [], 0
+    try:
+        while total < MAX_BODY:
+            part = resp.read(min(65536, MAX_BODY - total))
+            if not part:
+                break
+            chunks.append(part)
+            total += len(part)
+    except Exception:
+        pass
+    return b"".join(chunks)
+
+
+def safe_gunzip(raw: bytes) -> bytes:
+    """gzip 解压。内容被截断(只收到前半部分)时,仍尽量解出已有内容,避免页面标记丢失。"""
+    try:
+        return gzip.decompress(raw)
+    except Exception:
+        pass
+    try:
+        return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw)
+    except Exception:
+        return raw
+
+
 def http_fetch(url: str, mark: int = 0, socks_port: int = 0, max_redirects: int = 5, timeout: int = 12):
     ctx = ssl.create_default_context()
     cur = url
@@ -730,19 +792,17 @@ def http_fetch(url: str, mark: int = 0, socks_port: int = 0, max_redirects: int 
                     "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
                     "Accept-Language": "en-US,en;q=0.9",
                     "Accept-Encoding": "gzip, identity",
+                    "Cookie": "SOCS=CAI; CONSENT=YES+cb",
                     "Connection": "close",
                 },
             )
             resp = conn.getresponse()
             if conn.resolved_ips:
                 dns_ips = conn.resolved_ips
-            raw = resp.read(524288)
+            raw = read_body(resp)
             enc = (resp.getheader("Content-Encoding") or "").lower()
-            if "gzip" in enc:
-                try:
-                    raw = gzip.decompress(raw)
-                except Exception:
-                    pass
+            if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+                raw = safe_gunzip(raw)
             body = raw.decode("utf-8", errors="ignore")
             status = resp.status
             loc = resp.getheader("Location")
@@ -793,6 +853,13 @@ def classify_error(exc: Exception):
 
 
 def classify_domain_response(domain: str, res: dict):
+    """
+    返回 (category, detail)。category:
+      AVAILABLE        明确可用(页面含正向标记 / API 可达)
+      GEO_BLOCKED      明确地区受限(命中受限短语 / 标记为 false / 重定向到 available-regions)
+      NO_POSITIVE_FLAG Gemini 页面壳正常加载,但没有出现正向标记(可能受限,也可能是 Google 改了页面格式)
+      其余             HTTP_403/HTTP_429/AUTH_OR_CAPTCHA/SERVER_ERROR/UNCERTAIN ...
+    """
     status = res["status"]
     final_url = res["final_url"].lower()
     body_l = res["body"].lower()
@@ -803,6 +870,10 @@ def classify_domain_response(domain: str, res: dict):
 
     if domain == "aistudio.google.com" and "/available-regions" in final_url:
         return "GEO_BLOCKED", "redirected_to_available_regions"
+
+    # Gemini 正向标记优先于下方所有通用启发式(页面里常含 recaptcha 等字样,不能据此误判)
+    if domain == "gemini.google.com" and FLAG_POS in body_l:
+        return "AVAILABLE", "wiz_flag_true"
 
     if status == 403:
         if domain == "generativelanguage.googleapis.com" and (
@@ -819,7 +890,7 @@ def classify_domain_response(domain: str, res: dict):
             return "AVAILABLE", "api_reachable_unauth_400"
         return "UNCERTAIN", "http_400"
 
-    if "google.com/sorry" in final_url or "recaptcha" in body_l or "unusual traffic" in body_l:
+    if "google.com/sorry" in final_url or "unusual traffic from your computer network" in body_l:
         return "AUTH_OR_CAPTCHA", "captcha_or_sorry"
 
     if "consent.google.com" in final_url:
@@ -829,14 +900,14 @@ def classify_domain_response(domain: str, res: dict):
         return "SERVER_ERROR", f"http_{status}"
 
     if domain == "gemini.google.com":
-        if "accounts.google.com" in final_url and "45631641" not in body_l:
+        if "accounts.google.com" in final_url:
             return "AUTH_OR_CAPTCHA", "login_redirect"
         if status == 200:
-            if "45631641,null,true" in body_l or '45631641,"' in body_l:
-                return "AVAILABLE", "wiz_flag_available"
-            if "gemini" in body_l and "wiz_global_data" in body_l:
-                return "AVAILABLE", "gemini_shell_200"
-            return "UNCERTAIN", "http_200_no_positive_marker"
+            shell = ("wiz_global_data" in body_l or "af_initdatacallback" in body_l) and len(body_l) > 2000
+            if shell:
+                # 注意: 旧版把"页面壳正常"直接判为可用,这是地区受限时仍显示 DIRECT 的主因之一
+                return "NO_POSITIVE_FLAG", "shell_200_without_flag"
+            return "UNCERTAIN", "http_200_no_shell"
         return "UNCERTAIN", f"http_{status}"
 
     if domain == "aistudio.google.com":
@@ -893,19 +964,37 @@ def probe_path(mode_label: str, mark: int = 0, socks_port: int = 0):
     ]
     return {
         "path": mode_label, "egress_ip": egress_ip,
-        "verdict": core["category"], "aux_geo_blocked": aux_geo, "domains": results,
+        "verdict": core["category"], "core_detail": core.get("detail", ""),
+        "aux_geo_blocked": aux_geo, "domains": results,
     }
+
+
+def note_marker(st: dict, probe: dict):
+    """记录"正向标记确实能在本机观测到":之后才允许把 NO_POSITIVE_FLAG 当作受限处理。"""
+    if probe.get("verdict") == "AVAILABLE" and probe.get("core_detail") == "wiz_flag_true":
+        if not st.get("flag_marker_ok"):
+            st["flag_marker_ok"] = True
+            LOG.info("已观测到 Gemini 正向标记(45631641,null,true)，页面标记检测已校准")
+
+
+def effectively_blocked(st: dict, probe: dict) -> bool:
+    v = probe.get("verdict")
+    if v == "GEO_BLOCKED":
+        return True
+    return v == "NO_POSITIVE_FLAG" and bool(st.get("flag_marker_ok"))
+
+
+EP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})\b")
 
 
 def read_current_endpoint():
     rc, out, _ = wcli("settings")
     if rc == 0:
         for line in out.splitlines():
-            low = line.lower()
-            if "custom endpoint" in low or low.strip().startswith("endpoint:"):
-                val = line.split(":", 1)[1].strip()
-                if val and val.lower() not in ("(none)", "none", "unset", "not set"):
-                    return val
+            if "endpoint" in line.lower():
+                m = EP_RE.search(line)
+                if m:
+                    return m.group(1)
     return "default"
 
 
@@ -996,9 +1085,11 @@ def rotate_endpoint(st: dict):
             "Endpoint=%s | 旧IP=%s -> 新IP=%s (变化=%s) | Gemini判定=%s",
             cand, old_ip or "?", new_ip or "?", ip_changed, probe["verdict"],
         )
+        note_marker(st, probe)
         if probe["verdict"] == "AVAILABLE":
             st["current_endpoint"] = cand
             st["verified_endpoint"] = cand
+            st["endpoint_switched"] = {"from": old_ep, "to": cand, "at": now_iso()}
             LOG.info("Endpoint %s 验证通过，Gemini 可正常访问", cand)
             return True
         time.sleep(CFG["ENDPOINT_RETRY_SLEEP"])
@@ -1064,6 +1155,117 @@ def verify_unmarked_connectivity():
     return res, non_warp
 
 
+def wait_warp_proxy(max_wait: float):
+    deadline = time.monotonic() + max_wait
+    while not STOP_REQUESTED:
+        if check_warp_trace():
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(5)
+    return False
+
+
+def load_reboot_history():
+    try:
+        with open(REBOOT_HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [int(x) for x in data if isinstance(x, (int, float))]
+    except Exception:
+        return []
+
+
+def save_reboot_history(hist):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    tmp = REBOOT_HISTORY_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(hist[-20:], f)
+    os.replace(tmp, REBOOT_HISTORY_FILE)
+
+
+def system_uptime():
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            return float(f.read().split()[0])
+    except Exception:
+        return 1e9
+
+
+def reboot_allowed():
+    """防重启死循环: 开机不足 10 分钟 / 距上次自动重启不足 REBOOT_MIN_INTERVAL / 24 小时内超过 REBOOT_MAX_PER_DAY 次, 均不重启。"""
+    now = time.time()
+    hist = load_reboot_history()
+    up = system_uptime()
+    if up < 600:
+        return False, f"系统刚启动仅 {int(up)} 秒(<600)"
+    if hist and now - max(hist) < CFG["REBOOT_MIN_INTERVAL"]:
+        return False, f"距上次自动重启仅 {int(now - max(hist))} 秒(<{CFG['REBOOT_MIN_INTERVAL']})"
+    recent = [t for t in hist if now - t < 86400]
+    if len(recent) >= CFG["REBOOT_MAX_PER_DAY"]:
+        return False, f"24 小时内已自动重启 {len(recent)} 次(上限 {CFG['REBOOT_MAX_PER_DAY']})"
+    return True, ""
+
+
+def post_endpoint_switch_action(st: dict):
+    """Endpoint 轮换成功(新 Endpoint 已验证 Gemini 可用)后执行的动作: reboot | restart | none"""
+    action = CFG["ENDPOINT_SWITCH_ACTION"]
+    sw = st.get("endpoint_switched") or {}
+    st["mode"] = "WARP"
+    st["last_valid_mode"] = "WARP"
+    try:
+        save_state(st, backup_first=False)
+    except Exception as exc:
+        LOG.warning("保存状态失败(继续执行后续动作): %s", exc)
+
+    if action == "none":
+        LOG.info("Endpoint 已切换 %s -> %s，ENDPOINT_SWITCH_ACTION=none，不执行重启动作", sw.get("from"), sw.get("to"))
+        return
+
+    if action == "restart":
+        rc, _, err = run_cmd(["systemd-run", "--on-active=15s", "--unit=warp-google-post-switch", ENGINE, "restart"])
+        if rc == 0:
+            LOG.warning("Endpoint 已切换 %s -> %s，15 秒后自动重启 WARP 相关服务", sw.get("from"), sw.get("to"))
+        else:
+            LOG.error("计划重启服务失败: %s", err)
+        return
+
+    ok, why = reboot_allowed()
+    if not ok:
+        LOG.warning("Endpoint 已切换 %s -> %s，但触发防循环保护，本次不自动重启 Ubuntu: %s", sw.get("from"), sw.get("to"), why)
+        return
+    minutes = max(1, (int(CFG["REBOOT_DELAY_SEC"]) + 59) // 60)
+    hist = load_reboot_history()
+    hist.append(int(time.time()))
+    save_reboot_history(hist)
+    msg = f"warp-google: Gemini endpoint switched {sw.get('from')} -> {sw.get('to')}, rebooting"
+    rc, _, err = run_cmd(["shutdown", "-r", f"+{minutes}", msg])
+    if rc != 0:
+        rc, _, err = run_cmd(["systemd-run", f"--on-active={minutes * 60}s", "--unit=warp-google-reboot", "systemctl", "reboot"])
+    if rc == 0:
+        LOG.warning("Endpoint 已切换 %s -> %s，将在 %d 分钟后自动重启 Ubuntu (取消: warp cancel-reboot)", sw.get("from"), sw.get("to"), minutes)
+    else:
+        save_reboot_history(hist[:-1])
+        LOG.error("计划自动重启失败: %s", err)
+
+
+def cmd_cancel_reboot():
+    rc1, _, _ = run_cmd(["shutdown", "-c"])
+    run_cmd(["systemctl", "stop", "warp-google-reboot.timer"])
+    hist = load_reboot_history()
+    if hist:
+        save_reboot_history(hist[:-1])
+    print("已尝试取消计划中的自动重启" if rc1 == 0 else "当前没有计划中的 shutdown 任务 (若使用了 systemd-run 备用方式, 已停止对应定时器)")
+
+
+def cmd_reboot_status():
+    hist = load_reboot_history()
+    ok, why = reboot_allowed()
+    print(f"ENDPOINT_SWITCH_ACTION = {CFG['ENDPOINT_SWITCH_ACTION']}")
+    print(f"延迟={CFG['REBOOT_DELAY_SEC']}s  最小间隔={CFG['REBOOT_MIN_INTERVAL']}s  每日上限={CFG['REBOOT_MAX_PER_DAY']}")
+    print("历史自动重启: " + (", ".join(now_iso(t) for t in hist[-5:]) if hist else "无"))
+    print("当前是否允许自动重启: " + ("是" if ok else f"否 ({why})"))
+
+
 def restore_boot_state():
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(STATE_LOCK_FILE, "w") as lf:
@@ -1071,7 +1273,7 @@ def restore_boot_state():
         st = load_state()
         mode = st.get("last_valid_mode", "DIRECT")
         if mode == "WARP":
-            if check_warp_trace():
+            if check_warp_trace() or wait_warp_proxy(30):
                 ok, err = enable_gemini_warp()
                 if ok:
                     st["mode"] = "WARP"
@@ -1091,14 +1293,65 @@ def restore_boot_state():
         save_state(st, backup_first=False)
 
 
+def compute_wait(st: dict, quick: bool):
+    """quick=True 表示本轮因 WARP 代理未就绪/规则挂载失败而未完成, 缩短间隔重试(最多 MAX_QUICK_RETRIES 次)。"""
+    if quick and int(st.get("quick_retries", 0)) < CFG["MAX_QUICK_RETRIES"]:
+        st["quick_retries"] = int(st.get("quick_retries", 0)) + 1
+        return max(30, CFG["RETRY_INTERVAL"]), True
+    if not quick:
+        st["quick_retries"] = 0
+    return CFG["MIN_INTERVAL"] + secrets.randbelow(CFG["MAX_INTERVAL"] - CFG["MIN_INTERVAL"] + 1), False
+
+
+def switch_to_warp(st: dict, why: str):
+    """DIRECT -> WARP。返回 quick(是否需要快速重试)。"""
+    quick = False
+    st["mode"] = "SWITCHING"
+    save_state(st, backup_first=True)
+    LOG.warning("准备仅对三域名启用 WARP 精准分流 (依据: %s)...", why)
+    if not check_warp_trace():
+        st["mode"] = "ERROR"
+        st["last_error"] = "WARP SOCKS5 代理不可用，保留 DIRECT 防断网"
+        LOG.error(st["last_error"])
+        return True
+    ok, err = enable_gemini_warp()
+    if not ok:
+        disable_gemini_warp()
+        st["mode"] = "ERROR"
+        st["last_error"] = err
+        LOG.error("启用 WARP 分流失败并已回滚: %s", err)
+        return True
+    st["mode"] = "WARP"
+    st["last_valid_mode"] = "WARP"
+    st["direct_recover_streak"] = 0
+    st["last_error"] = ""
+    w_probe = probe_path("WARP", socks_port=CFG["PROXY_PORT"])
+    note_marker(st, w_probe)
+    st["last_warp_ip"] = w_probe["egress_ip"]
+    st["last_warp_result"] = w_probe
+    e2e, non_warp = verify_unmarked_connectivity()
+    LOG.info(
+        "已切换至 WARP | WARP_IP=%s | WARP_Gemini=%s | 端到端三域名=%s | 非WARP抽检=%s",
+        w_probe["egress_ip"] or "?", w_probe["verdict"],
+        {k: v["category"] for k, v in e2e.items()}, non_warp,
+    )
+    if effectively_blocked(st, w_probe):
+        LOG.warning("当前 WARP 出口也受地区限制，启动 Endpoint 自动轮换...")
+        if rotate_endpoint(st):
+            post_endpoint_switch_action(st)
+    return quick
+
+
 def run_check_round():
+    global ROUND_WAIT
     os.makedirs(STATE_DIR, exist_ok=True)
     with open(CHECK_LOCK_FILE, "w") as clf:
         try:
             fcntl.flock(clf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            LOG.warning("已有检测任务正在运行，跳过本次并发触发")
-            return 0
+            LOG.warning("已有检测任务正在运行，跳过本次并发触发(60 秒后重试)")
+            ROUND_WAIT = 60
+            return ROUND_WAIT
 
         with open(STATE_LOCK_FILE, "w") as slf:
             fcntl.flock(slf, fcntl.LOCK_EX)
@@ -1109,53 +1362,46 @@ def run_check_round():
             cur_mode = st.get("last_valid_mode", "DIRECT")
             cur_ep = read_current_endpoint()
             st["current_endpoint"] = cur_ep
+            quick = False
 
             LOG.info("======== 第 %d 轮 Gemini 健康检测开始 | 当前模式=%s | Endpoint=%s ========", rid, cur_mode, cur_ep)
 
             if cur_mode == "DIRECT":
                 disable_gemini_warp()
                 d_probe = probe_path("DIRECT", mark=CFG["DIRECT_MARK"])
+                note_marker(st, d_probe)
                 st["last_direct_ip"] = d_probe["egress_ip"]
                 st["last_direct_result"] = d_probe
                 verdict = d_probe["verdict"]
                 LOG.info(
-                    "DIRECT 检测结果: IP=%s | 判定=%s | 详情=%s | aux_geo=%s",
-                    d_probe["egress_ip"] or "?", verdict,
+                    "DIRECT 检测结果: IP=%s | 判定=%s(%s) | 详情=%s | aux_geo=%s",
+                    d_probe["egress_ip"] or "?", verdict, d_probe.get("core_detail", ""),
                     {k: v["category"] for k, v in d_probe["domains"].items()},
                     d_probe["aux_geo_blocked"],
                 )
 
-                if verdict == "GEO_BLOCKED":
-                    st["mode"] = "SWITCHING"
-                    save_state(st, backup_first=True)
-                    LOG.warning("直连明确受到 Gemini 地区限制，准备仅对三域名启用 WARP 精准分流...")
-                    if not check_warp_trace():
-                        st["mode"] = "ERROR"
-                        st["last_error"] = "WARP SOCKS5 代理不可用，保留 DIRECT 防断网"
-                        LOG.error(st["last_error"])
+                switch = effectively_blocked(st, d_probe)
+                why = "直连明确受到 Gemini 地区限制"
+                if not switch and verdict in ("NO_POSITIVE_FLAG", "UNCERTAIN") and CFG["DIFFERENTIAL_DETECT"]:
+                    # 差分检测: 直连没有"可用"证据时, 用 WARP 出口对照; WARP 出口明确可用则认定直连受限
+                    if check_warp_trace():
+                        wd = probe_path("WARP_DIFF", socks_port=CFG["PROXY_PORT"])
+                        note_marker(st, wd)
+                        LOG.info(
+                            "差分检测: 直连=%s(%s) | WARP出口=%s(%s) | WARP_IP=%s",
+                            verdict, d_probe.get("core_detail", ""), wd["verdict"], wd.get("core_detail", ""),
+                            wd["egress_ip"] or "?",
+                        )
+                        if wd["verdict"] == "AVAILABLE":
+                            switch = True
+                            why = "差分检测: 直连无可用证据而 WARP 出口 Gemini 可用"
                     else:
-                        ok, err = enable_gemini_warp()
-                        if not ok:
-                            disable_gemini_warp()
-                            st["mode"] = "ERROR"
-                            st["last_error"] = err
-                            LOG.error("启用 WARP 分流失败并已回滚: %s", err)
-                        else:
-                            st["mode"] = "WARP"
-                            st["last_valid_mode"] = "WARP"
-                            st["direct_recover_streak"] = 0
-                            w_probe = probe_path("WARP", socks_port=CFG["PROXY_PORT"])
-                            st["last_warp_ip"] = w_probe["egress_ip"]
-                            st["last_warp_result"] = w_probe
-                            e2e, non_warp = verify_unmarked_connectivity()
-                            LOG.info(
-                                "已切换至 WARP | WARP_IP=%s | WARP_Gemini=%s | 端到端三域名=%s | 非WARP抽检=%s",
-                                w_probe["egress_ip"] or "?", w_probe["verdict"],
-                                {k: v["category"] for k, v in e2e.items()}, non_warp,
-                            )
-                            if w_probe["verdict"] == "GEO_BLOCKED":
-                                LOG.warning("当前 WARP 出口也受地区限制，启动 Endpoint 自动轮换...")
-                                rotate_endpoint(st)
+                        LOG.warning("差分检测需要 WARP 代理，但代理暂不可用，稍后快速重试")
+                        quick = True
+
+                if switch:
+                    if switch_to_warp(st, why):
+                        quick = True
                 elif verdict == "AVAILABLE":
                     st["mode"] = "DIRECT"
                     st["last_valid_mode"] = "DIRECT"
@@ -1164,7 +1410,7 @@ def run_check_round():
                     st["mode"] = "DIRECT"
                     st["last_valid_mode"] = "DIRECT"
                     st["last_error"] = f"direct_probe:{verdict}"
-                    LOG.info("非地区限制状态(%s)，不触发 WARP 切换，保持 DIRECT", verdict)
+                    LOG.info("未达到切换条件(%s)，保持 DIRECT", verdict)
 
             else:
                 if check_warp_trace():
@@ -1172,33 +1418,39 @@ def run_check_round():
                     if not ok:
                         disable_gemini_warp()
                         st["last_error"] = err
+                        quick = True
                         LOG.error("WARP_GEMINI 规则异常，已临时放行: %s", err)
                 else:
                     disable_gemini_warp()
                     st["last_error"] = "WARP 代理暂不可用，三域名临时放行直连"
+                    quick = True
                     LOG.warning(st["last_error"])
 
                 w_probe = probe_path("WARP", socks_port=CFG["PROXY_PORT"])
+                note_marker(st, w_probe)
                 st["last_warp_ip"] = w_probe["egress_ip"]
                 st["last_warp_result"] = w_probe
                 LOG.info(
-                    "WARP 出口检测: IP=%s | 判定=%s | 详情=%s",
-                    w_probe["egress_ip"] or "?", w_probe["verdict"],
+                    "WARP 出口检测: IP=%s | 判定=%s(%s) | 详情=%s",
+                    w_probe["egress_ip"] or "?", w_probe["verdict"], w_probe.get("core_detail", ""),
                     {k: v["category"] for k, v in w_probe["domains"].items()},
                 )
-                if w_probe["verdict"] == "GEO_BLOCKED":
+                if effectively_blocked(st, w_probe):
                     st["mode"] = "SWITCHING"
                     save_state(st, backup_first=True)
-                    rotate_endpoint(st)
+                    rotated = rotate_endpoint(st)
                     st["mode"] = "WARP"
+                    if rotated:
+                        post_endpoint_switch_action(st)
 
                 d_probe = probe_path("DIRECT_BYPASS", mark=CFG["DIRECT_MARK"])
+                note_marker(st, d_probe)
                 st["last_direct_ip"] = d_probe["egress_ip"]
                 st["last_direct_result"] = d_probe
                 d_verdict = d_probe["verdict"]
                 LOG.info(
-                    "独立直连旁路检测(SO_MARK): IP=%s | 判定=%s | 详情=%s",
-                    d_probe["egress_ip"] or "?", d_verdict,
+                    "独立直连旁路检测(SO_MARK): IP=%s | 判定=%s(%s) | 详情=%s",
+                    d_probe["egress_ip"] or "?", d_verdict, d_probe.get("core_detail", ""),
                     {k: v["category"] for k, v in d_probe["domains"].items()},
                 )
 
@@ -1226,17 +1478,19 @@ def run_check_round():
                         LOG.info("直连探测未通过(%s)，连续成功计数归零，保持 WARP", d_verdict)
                     st["direct_recover_streak"] = 0
 
-            wait_sec = CFG["MIN_INTERVAL"] + secrets.randbelow(CFG["MAX_INTERVAL"] - CFG["MIN_INTERVAL"] + 1)
+            wait_sec, was_quick = compute_wait(st, quick)
             end_ts = time.time()
             st["last_check_end"] = now_iso(end_ts)
             st["last_wait_seconds"] = wait_sec
             st["next_check_at"] = now_iso(end_ts + wait_sec)
             save_state(st, backup_first=False)
             LOG.info(
-                "======== 第 %d 轮检测结束 | 当前状态=%s | 连续直连正常=%d | 下轮随机等待=%d 秒(约 %.1f 分钟) | 预计下轮=%s ========",
-                rid, st["mode"], st["direct_recover_streak"], wait_sec, wait_sec / 60.0, st["next_check_at"],
+                "======== 第 %d 轮检测结束 | 当前状态=%s | 连续直连正常=%d | 下轮等待=%d 秒(约 %.1f 分钟)%s | 预计下轮=%s ========",
+                rid, st["mode"], st["direct_recover_streak"], wait_sec, wait_sec / 60.0,
+                " [快速重试]" if was_quick else "", st["next_check_at"],
             )
-    return 0
+            ROUND_WAIT = wait_sec
+    return ROUND_WAIT
 
 
 def handle_sigterm(signum, frame):
@@ -1247,15 +1501,24 @@ def handle_sigterm(signum, frame):
 def run_daemon():
     signal.signal(signal.SIGTERM, handle_sigterm)
     signal.signal(signal.SIGINT, handle_sigterm)
-    restore_boot_state()
+    if CFG["BOOT_WAIT_PROXY"] > 0:
+        LOG.info("等待 WARP SOCKS5 代理就绪(最多 %d 秒)...", CFG["BOOT_WAIT_PROXY"])
+        if wait_warp_proxy(CFG["BOOT_WAIT_PROXY"]):
+            LOG.info("WARP 代理已就绪")
+        else:
+            LOG.warning("等待超时，WARP 代理仍未就绪，仍将继续(后续轮次会快速重试)")
+    try:
+        restore_boot_state()
+    except Exception as exc:
+        LOG.exception("启动状态恢复异常(继续进入检测循环): %s", exc)
     while not STOP_REQUESTED:
+        wait_sec = 0
         try:
-            run_check_round()
+            wait_sec = int(run_check_round() or 0)
         except Exception as exc:
             LOG.exception("检测轮次发生未捕获异常: %s", exc)
-        st = load_state()
-        wait_sec = int(st.get("last_wait_seconds") or 0)
-        if wait_sec < CFG["MIN_INTERVAL"] or wait_sec > CFG["MAX_INTERVAL"]:
+            wait_sec = 300
+        if wait_sec < 30 or wait_sec > max(CFG["MAX_INTERVAL"], 3600):
             wait_sec = CFG["MIN_INTERVAL"] + secrets.randbelow(CFG["MAX_INTERVAL"] - CFG["MIN_INTERVAL"] + 1)
         slept = 0
         while slept < wait_sec and not STOP_REQUESTED:
@@ -1269,16 +1532,87 @@ def cmd_status():
     print(json.dumps(st, ensure_ascii=False, indent=2))
 
 
+def cmd_force(target: str):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(STATE_LOCK_FILE, "w") as lf:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("检测任务正在运行，请稍后重试")
+            return 1
+        st = load_state()
+        if target == "WARP":
+            if not check_warp_trace():
+                print("WARP 代理不可用，无法切换")
+                return 1
+            ok, err = enable_gemini_warp()
+            if not ok:
+                disable_gemini_warp()
+                print(f"启用失败: {err}")
+                return 1
+            st.update(mode="WARP", last_valid_mode="WARP", direct_recover_streak=0, last_error="")
+            print("已手动切换为 WARP 模式(仅三域名按 SNI 精确走 WARP)。注意: 若直连连续两轮检测可用, 守护进程会自动回归 DIRECT。")
+        else:
+            disable_gemini_warp()
+            st.update(mode="DIRECT", last_valid_mode="DIRECT", direct_recover_streak=0, last_error="")
+            print("已手动切换为 DIRECT 直连模式。")
+        save_state(st, backup_first=True)
+    return 0
+
+
+def _dbg_one(label: str, domain: str, **kw):
+    url = f"https://{domain}/v1beta/models" if domain == "generativelanguage.googleapis.com" else f"https://{domain}/"
+    try:
+        res = http_fetch(url, timeout=15, **kw)
+    except Exception as exc:
+        print(f"  [{label}] {domain}: 请求失败 {type(exc).__name__}: {exc}")
+        return
+    body = res["body"]
+    bl = body.lower()
+    cat, detail = classify_domain_response(domain, res)
+    m = re.search(r',2,1,200,"([A-Z]{3})"', body)
+    print(f"  [{label}] {domain}")
+    print(f"      HTTP={res['status']}  跳转={len(res['redirects'])} 次  最终URL={res['final_url'][:90]}  正文={len(body)} 字节")
+    print(f"      判定={cat} ({detail})")
+    if domain == "gemini.google.com":
+        print(f"      正向标记={FLAG_POS in bl}  负向标记={FLAG_NEG in bl}  页面壳={'wiz_global_data' in bl}  页面识别国家码={m.group(1) if m else '?'}")
+
+
+def cmd_debug():
+    print("== Gemini 诊断 ==")
+    print(f"当前状态: {json.dumps({k: load_state().get(k) for k in ('mode', 'last_valid_mode', 'flag_marker_ok', 'current_endpoint')}, ensure_ascii=False)}")
+    print(f"配置: DIFFERENTIAL_DETECT={CFG['DIFFERENTIAL_DETECT']} ENDPOINT_SWITCH_ACTION={CFG['ENDPOINT_SWITCH_ACTION']}")
+    print(f"\n[直连 (SO_MARK 旁路)] 出口 IP: {get_egress_ip(mark=CFG['DIRECT_MARK']) or '?'}")
+    for d in TARGET_DOMAINS:
+        _dbg_one("DIRECT", d, mark=CFG["DIRECT_MARK"])
+    print(f"\n[WARP SOCKS5 127.0.0.1:{CFG['PROXY_PORT']}] 代理可用: {check_warp_trace()}  出口 IP: {get_egress_ip(socks_port=CFG['PROXY_PORT']) or '?'}")
+    for d in TARGET_DOMAINS:
+        _dbg_one("WARP", d, socks_port=CFG["PROXY_PORT"])
+    print("\n判读: 若 DIRECT 的 gemini 为 GEO_BLOCKED/NO_POSITIVE_FLAG 且 WARP 的 gemini 为 AVAILABLE, 守护进程下一轮会自动切换;")
+    print("      也可立即手动切换: warp gemini-on  (切回直连: warp gemini-off)")
+
+
 if __name__ == "__main__":
     sub = sys.argv[1] if len(sys.argv) > 1 else "status"
     if sub == "daemon":
         run_daemon()
     elif sub == "once":
-        sys.exit(run_check_round())
+        run_check_round()
+        sys.exit(0)
     elif sub == "restore":
         restore_boot_state()
     elif sub == "status":
         cmd_status()
+    elif sub == "debug":
+        cmd_debug()
+    elif sub == "force-warp":
+        sys.exit(cmd_force("WARP"))
+    elif sub == "force-direct":
+        sys.exit(cmd_force("DIRECT"))
+    elif sub == "reboot-status":
+        cmd_reboot_status()
+    elif sub == "cancel-reboot":
+        cmd_cancel_reboot()
     else:
         print(f"Unknown command: {sub}", file=sys.stderr)
         sys.exit(1)
@@ -1291,7 +1625,7 @@ write_engine() {
     write_python_modules
     cat > "$ENGINE" << 'ENGINE_EOF'
 #!/usr/bin/env bash
-# WARP-GOOGLE-ENGINE v2.3
+# WARP-GOOGLE-ENGINE v2.4
 # extra.list 非 Google 分流走 WARP_GOOGLE + redsocks(12345) + WARP_GOOGLE_X6(IPv6回落)
 # Gemini 三域名由 gemini_mgr.py + sni_proxy.py 精准动态管理
 
@@ -1310,7 +1644,7 @@ BLOCK_IPV6=${BLOCK_IPV6:-1}
 CHAIN=WARP_GOOGLE         # nat/OUTPUT : extra.list TCP 重定向到 redsocks
 CHAIN_F=WARP_GOOGLE_F     # filter/OUTPUT : extra.list 拒绝 UDP 443
 CHAIN_X6=WARP_GOOGLE_X6   # ip6tables filter/OUTPUT : 仅对 extra.list 域名阻断 IPv6，强制回落 IPv4
-CHAIN_6=WARP_GOOGLE6      # v2.0 遗留 Google IPv6 屏蔽链(v2.3 清理)
+CHAIN_6=WARP_GOOGLE6      # v2.0 遗留 Google IPv6 屏蔽链(v2.4 清理)
 CHAIN_G=WARP_GEMINI       # nat/OUTPUT : Gemini 三域名 IP 重定向到 SNI 分发器
 CHAIN_GF=WARP_GEMINI_F    # filter/OUTPUT : Gemini 三域名 IP 拒绝 UDP 443
 CHAIN_G6=WARP_GEMINI6     # ip6tables filter/OUTPUT : 仅三域名 AAAA(仅 WARP 模式挂载)
@@ -1398,7 +1732,7 @@ extra_list_sig() {
 }
 
 collect_targets() {
-    local f="$CONF_DIR/extra.list" line sig prev_sig cache="$STATE_DIR/extra-ips.cache" sigf="$STATE_DIR/extra-ips.sig"
+    local f="$CONF_DIR/extra.list" line sig prev_sig cache="$STATE_DIR/extra-ips.cache" sigf="$STATE_DIR/extra-ips.sig" tmp
     [ -f "$f" ] || return 0
     mkdir -p "$STATE_DIR"
     sig=$(extra_list_sig)
@@ -1408,6 +1742,8 @@ collect_targets() {
         echo "$sig" > "$sigf"
     fi
 
+    # v2.4: 先写临时文件再 mv。旧版用 `| tee "$cache"` 时 tee 会在 cat 读取前就把缓存截断, IP 累积失效
+    tmp=$(mktemp "$STATE_DIR/.extra.XXXXXX") || return 0
     {
         [ -f "$cache" ] && cat "$cache"
         while IFS= read -r line || [ -n "$line" ]; do
@@ -1421,7 +1757,9 @@ collect_targets() {
                 command -v dig >/dev/null 2>&1 && dig +short +time=2 +tries=1 A "$line" 2>/dev/null
             fi
         done < "$f"
-    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$' | sort -u | tee "$cache"
+    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$' | sort -u > "$tmp"
+    mv -f "$tmp" "$cache"
+    cat "$cache"
 }
 
 collect_extra_v6() {
@@ -1439,16 +1777,25 @@ collect_extra_v6() {
 }
 
 collect_gemini_v4() {
-    local d i
+    # Google 对同一域名按查询轮换返回不同 IP; 解析次数太少会漏掉部分 IP(漏掉的 IP 不会被重定向 => 直连 => 仍被地区限制)。
+    # v2.4: 多轮解析 + 可选 dig 补充 + 缓存累积(先写临时文件再 mv, 避免旧版 tee 截断缓存)
+    local d i tmp cache="$STATE_DIR/gemini-ips.cache"
     mkdir -p "$STATE_DIR"
+    tmp=$(mktemp "$STATE_DIR/.gemini.XXXXXX") || return 0
     {
-        [ -f "$STATE_DIR/gemini-ips.cache" ] && cat "$STATE_DIR/gemini-ips.cache"
-        for i in 1 2; do
+        [ -f "$cache" ] && cat "$cache"
+        for i in 1 2 3 4; do
             for d in $GEMINI_HOSTS; do
                 getent ahostsv4 "$d" 2>/dev/null | awk '{print $1}'
+                if [ "$i" = 1 ] && command -v dig >/dev/null 2>&1; then
+                    dig +short +time=2 +tries=1 A "$d" 2>/dev/null
+                    dig +short +time=2 +tries=1 A "$d" @8.8.8.8 2>/dev/null
+                fi
             done
         done
-    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -u | tee "$STATE_DIR/gemini-ips.cache"
+    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -u > "$tmp"
+    mv -f "$tmp" "$cache"
+    cat "$cache"
 }
 
 collect_gemini_v6() {
@@ -1769,12 +2116,40 @@ cmd_status() {
     else
         say "  ${CYAN}DIRECT 直连模式${NC} (未挂载 Gemini 劫持规则)"
     fi
+    say "${YELLOW}【Endpoint 切换后动作 / 自动重启保护】${NC}"
+    python3 "$LIB_DIR/gemini_mgr.py" reboot-status 2>/dev/null | sed 's/^/  /'
     say "${YELLOW}【Gemini 状态机详情】${NC}"
     python3 "$LIB_DIR/gemini_mgr.py" status 2>/dev/null || say "  尚无状态记录"
 }
 
+AUTOSTART_UNITS="warp-svc.service warp-redsocks.service warp-google.service warp-google-watchdog.timer warp-gemini.service"
+
+cmd_autostart() {
+    local act="${1:-status}" u
+    case "$act" in
+        on)
+            systemctl daemon-reload >/dev/null 2>&1
+            for u in $AUTOSTART_UNITS; do
+                systemctl enable "$u" >/dev/null 2>&1 || say "${YELLOW}! 无法设置开机自启: $u${NC}"
+            done
+            systemctl disable warp-sni.service >/dev/null 2>&1 || true   # warp-sni 仅在 WARP 分流模式下按需启动
+            ;;
+        off)
+            for u in $AUTOSTART_UNITS; do systemctl disable "$u" >/dev/null 2>&1; done
+            ;;
+        status) ;;
+        *) say "用法: warp autostart [on|off|status]"; return 1 ;;
+    esac
+    say "${YELLOW}【开机自启动状态】${NC}"
+    for u in $AUTOSTART_UNITS; do
+        printf '  %-32s 开机自启=%-10s 当前=%s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null || echo unknown)" "$(systemctl is-active "$u" 2>/dev/null)"
+    done
+    printf '  %-32s %-18s 当前=%s\n' "warp-sni.service" "(按需启动,不随开机)" "$(systemctl is-active warp-sni.service 2>/dev/null)"
+    return 0
+}
+
 cmd_update() {
-    say "${YELLOW}! v2.3 中 Gemini 采用三域名 SNI 精准动态匹配，google.list/google6.list 不再用于路由。${NC}"
+    say "${YELLOW}! v2.4 中 Gemini 采用三域名 SNI 精准动态匹配，google.list/google6.list 不再用于路由。${NC}"
     return 0
 }
 
@@ -1853,7 +2228,7 @@ cmd_uninstall() {
 
 usage() {
     cat << EOF
-WARP 管理工具 v2.3
+WARP 管理工具 v2.4
 
 用法: warp <命令>
 
@@ -1865,7 +2240,13 @@ WARP 管理工具 v2.3
   ip             对比直连 IP 与 WARP IP
   gemini-status  查看 Gemini 状态机 JSON 详情
   gemini-check   立即执行一轮带锁的 Gemini 健康检测
+  gemini-debug   诊断: 分别经"直连"和"WARP"请求三域名, 打印判定依据
+  gemini-on      手动强制 Gemini 三域名走 WARP (精准 SNI 分流)
+  gemini-off     手动强制 Gemini 三域名回到 DIRECT
   gemini-logs    实时查看 Gemini 检测日志 (保留 7 天)
+  autostart      开机自启动: on | off | status
+  reboot-status  查看 Endpoint 切换后的动作(重启/重启服务/无)及防循环保护状态
+  cancel-reboot  取消已计划的自动重启
   rescue         紧急恢复: 移除全部规则并断开 WARP
   rollback       从最近备份回滚脚本与配置
   uninstall      完全卸载
@@ -1893,6 +2274,12 @@ case "${1:-}" in
     gemini-rules-off)  gemini_rules_off ;;
     gemini-status)     python3 "$LIB_DIR/gemini_mgr.py" status ;;
     gemini-check)      python3 "$LIB_DIR/gemini_mgr.py" once ;;
+    gemini-debug)      python3 "$LIB_DIR/gemini_mgr.py" debug ;;
+    gemini-on)         python3 "$LIB_DIR/gemini_mgr.py" force-warp ;;
+    gemini-off)        python3 "$LIB_DIR/gemini_mgr.py" force-direct ;;
+    autostart)         cmd_autostart "${2:-status}" ;;
+    reboot-status)     python3 "$LIB_DIR/gemini_mgr.py" reboot-status ;;
+    cancel-reboot)     python3 "$LIB_DIR/gemini_mgr.py" cancel-reboot ;;
     gemini-logs)       tail -n 100 -f "$LOG_DIR/gemini.log" ;;
     ensure-proxy-mode) ensure_proxy_mode ;;
     setup-warp)        cmd_setup_warp ;;
@@ -1903,8 +2290,23 @@ ENGINE_EOF
     chmod 755 "$ENGINE"
 }
 
+conf_keep() {
+    local v
+    v=$(sed -n "s/^$1=//p" "$CONF_DIR/warp-google.conf" 2>/dev/null | tail -n1)
+    echo "${v:-$2}"
+}
+
 write_config() {
     mkdir -p "$CONF_DIR" "$LOG_DIR"
+    # 升级安装时保留用户已修改过的可调参数
+    local c_min c_max c_tries c_sleep c_diff c_retry c_qr c_bw c_act c_delay c_rmin c_rmax c_v6
+    c_min=$(conf_keep MIN_INTERVAL 1800);            c_max=$(conf_keep MAX_INTERVAL 3600)
+    c_tries=$(conf_keep MAX_ENDPOINT_TRIES 5);       c_sleep=$(conf_keep ENDPOINT_RETRY_SLEEP 5)
+    c_diff=$(conf_keep DIFFERENTIAL_DETECT 1);       c_retry=$(conf_keep RETRY_INTERVAL 120)
+    c_qr=$(conf_keep MAX_QUICK_RETRIES 5);           c_bw=$(conf_keep BOOT_WAIT_PROXY 120)
+    c_act=$(conf_keep ENDPOINT_SWITCH_ACTION reboot); c_delay=$(conf_keep REBOOT_DELAY_SEC 60)
+    c_rmin=$(conf_keep REBOOT_MIN_INTERVAL 21600);   c_rmax=$(conf_keep REBOOT_MAX_PER_DAY 2)
+    c_v6=$(conf_keep BLOCK_IPV6 1)
     # 移除可能与 Python TimedRotatingFileHandler 冲突的外部 logrotate 规则
     rm -f /etc/logrotate.d/warp-google
 
@@ -1913,13 +2315,28 @@ PROXY_PORT=$PROXY_PORT
 REDIR_PORT=$REDIR_PORT
 SNI_PORT=$SNI_PORT
 DIRECT_MARK=$DIRECT_MARK
-BLOCK_IPV6=1
+BLOCK_IPV6=$c_v6
 REDSOCKS_BIN=$REDSOCKS_BIN
 REDSOCKS_SRC=$REDSOCKS_SRC
-MIN_INTERVAL=1800
-MAX_INTERVAL=3600
-MAX_ENDPOINT_TRIES=5
-ENDPOINT_RETRY_SLEEP=5
+# --- Gemini 检测节奏 ---
+MIN_INTERVAL=$c_min
+MAX_INTERVAL=$c_max
+# 需要切换但 WARP 代理未就绪/规则挂载失败时的快速重试间隔(秒)与最大次数
+RETRY_INTERVAL=$c_retry
+MAX_QUICK_RETRIES=$c_qr
+# 开机后等待 WARP 代理就绪的最长秒数
+BOOT_WAIT_PROXY=$c_bw
+# 差分检测(1=开启): 直连没有"可用"证据且 WARP 出口 Gemini 明确可用时, 认定直连受限并切到 WARP
+DIFFERENTIAL_DETECT=$c_diff
+# --- Endpoint 轮换 ---
+MAX_ENDPOINT_TRIES=$c_tries
+ENDPOINT_RETRY_SLEEP=$c_sleep
+# Endpoint 轮换成功后的动作: reboot(重启 Ubuntu) | restart(仅重启 WARP 相关服务) | none
+ENDPOINT_SWITCH_ACTION=$c_act
+# reboot 的延迟秒数(按分钟向上取整, 最少 60) / 两次自动重启最小间隔(秒) / 每 24 小时最多次数
+REBOOT_DELAY_SEC=$c_delay
+REBOOT_MIN_INTERVAL=$c_rmin
+REBOOT_MAX_PER_DAY=$c_rmax
 EOF
 
     cat > "$CONF_DIR/redsocks.conf" << EOF
@@ -2201,12 +2618,15 @@ EOF
 Description=WARP Gemini Direct-First Dynamic Router & Random Scheduler (30-60m)
 After=network-online.target warp-svc.service warp-google.service
 Wants=network-online.target warp-google.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/env python3 $LIB_DIR/gemini_mgr.py daemon
 Restart=always
 RestartSec=10
+TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target
@@ -2215,6 +2635,7 @@ EOF
     systemctl daemon-reload
     systemctl enable warp-svc warp-redsocks warp-google warp-google-watchdog.timer warp-gemini >/dev/null 2>&1
     systemctl disable warp-sni >/dev/null 2>&1 || true
+    [ -x "$ENGINE" ] && "$ENGINE" autostart on >/dev/null 2>&1 || true
 }
 
 setup_proxy_rules() {
@@ -2258,8 +2679,12 @@ do_install() {
     echo
     "$ENGINE" test
     echo
-    ok "安装/更新完成！extra.list 走 WARP 已校验，Gemini 默认为 DIRECT 直连。"
-    echo -e "日志查看: ${CYAN}warp gemini-logs${NC}  |  状态查看: ${CYAN}warp status${NC}  |  回滚: ${CYAN}warp rollback${NC}"
+    ok "安装/更新完成！extra.list 走 WARP 已校验，Gemini 默认为 DIRECT 直连(检测到受限会自动切 WARP)。"
+    "$ENGINE" autostart status
+    echo
+    echo -e "日志: ${CYAN}warp gemini-logs${NC} | 状态: ${CYAN}warp status${NC} | 诊断: ${CYAN}warp gemini-debug${NC} | 手动切换: ${CYAN}warp gemini-on / gemini-off${NC}"
+    echo -e "Endpoint 切换后动作: ${CYAN}$(conf_keep ENDPOINT_SWITCH_ACTION reboot)${NC} (修改: $CONF_DIR/warp-google.conf 中 ENDPOINT_SWITCH_ACTION=reboot|restart|none ，改后执行 warp restart)"
+    echo -e "回滚: ${CYAN}warp rollback${NC}"
 }
 
 do_uninstall() {
@@ -2284,15 +2709,17 @@ show_menu() {
     local choice
     while true; do
         echo -e "${YELLOW}请选择操作:${NC}\n"
-        echo -e "  ${GREEN}1.${NC} 安装 / 增量升级 WARP (v2.3 稳定版)"
+        echo -e "  ${GREEN}1.${NC} 安装 / 增量升级 WARP (v2.4 稳定版)"
         echo -e "  ${GREEN}2.${NC} 卸载 WARP"
         echo -e "  ${GREEN}3.${NC} 查看状态 / 测试"
         echo -e "  ${GREEN}4.${NC} 重启服务"
         echo -e "  ${GREEN}5.${NC} 立即执行一轮 Gemini 检测"
         echo -e "  ${GREEN}6.${NC} 紧急恢复 (移除规则并断开 WARP)"
         echo -e "  ${GREEN}7.${NC} 回滚至上一次备份"
+        echo -e "  ${GREEN}8.${NC} 开机自启动: 开启并查看状态"
+        echo -e "  ${GREEN}9.${NC} Gemini 诊断 (直连 vs WARP 判定依据)"
         echo -e "  ${GREEN}0.${NC} 退出\n"
-        read -r -p "请输入选项 [0-7]: " choice < /dev/tty || exit 0
+        read -r -p "请输入选项 [0-9]: " choice < /dev/tty || exit 0
         echo
         case $choice in
             1) do_install ;;
@@ -2302,6 +2729,8 @@ show_menu() {
             5) [ -x "$ENGINE" ] && "$ENGINE" gemini-check || err "尚未安装" ;;
             6) do_rescue ;;
             7) [ -x "$ENGINE" ] && "$ENGINE" rollback || err "尚未安装" ;;
+            8) [ -x "$ENGINE" ] && { "$ENGINE" autostart on; } || err "尚未安装" ;;
+            9) [ -x "$ENGINE" ] && "$ENGINE" gemini-debug || err "尚未安装" ;;
             0) echo -e "${GREEN}再见！${NC}"; exit 0 ;;
             *) err "无效选项" ;;
         esac
