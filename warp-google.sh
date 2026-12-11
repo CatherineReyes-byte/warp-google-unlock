@@ -1,26 +1,31 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  WARP 一键脚本 v2.4 —— Cloudflare 官方客户端 + 精准动态分流
+#  WARP 一键脚本 v2.5 —— Cloudflare 官方客户端 + Google 系动态全走 WARP
 #
-#  v2.4 变更:
-#    - Gemini 可用性判据简化为唯一标准: 访问 https://aistudio.google.com/ 被跳转到
+#  v2.5 变更:
+#    - 取消"仅 Gemini 三域名"分流: WARP 模式下 Google 系(Google 官方公布的 IP 段, 80/443 TCP)全部走 WARP。
+#      IP 段来源: https://www.gstatic.com/ipranges/goog.json (缓存 7 天), 抓取失败时使用内置主要网段兜底;
+#      QUIC(UDP 443) 拒绝以回落 TCP, Google IPv6(80/443) 拒绝以回落 IPv4。
+#    - 触发条件/回切/手动切换/Endpoint 轮换逻辑不变, 作用范围由"三域名"扩大为"Google 全系"。
+#
+#  v2.4 变更(沿用):
+#    - Gemini 可用性判据为唯一标准: 访问 https://aistudio.google.com/ 被跳转到
 #      https://aistudio.google.com/docs/available-regions => unavailable(受限, 切 WARP / 轮换 Endpoint);
-#      其他任何情况一律视为 available。(旧版依赖页面内容/标记, 页面格式一变就永远判不出受限)
+#      其他任何情况一律视为 available。
 #    - WARP 代理未就绪时 2 分钟快速重试(不再空等 30~60 分钟)
-#    - 修复 IP 缓存被 tee 截断的竞态; 增加解析轮数提高 Gemini IP 覆盖率
+#    - 修复 IP 缓存被 tee 截断的竞态
 #    - 开机自启动(warp autostart on|off|status)
 #    - Endpoint 自动轮换成功后重启 WARP 相关服务(不重启系统; ENDPOINT_SWITCH_ACTION=restart|none, 含防循环保护)
-#    - 新增 warp gemini-debug / gemini-on / gemini-off / gemini-auto / endpoints / endpoint-set / restart-warp
-#    - 菜单新增: Gemini 直连/WARP 手动切换(10)、手动选择 Endpoint(11, 每个候选一个选项)
+#    - warp google-on / google-off / google-auto (别名 gemini-*) / endpoints / endpoint-set / restart-warp / gemini-debug
+#    - 菜单: Google 直连/WARP 手动切换(10)、手动选择 Endpoint(11, 每个候选一个选项)
 #
 #  设计原则:
 #    1. 非 Google 系 (extra.list): 完整保留原版解析机制 + WARP_GOOGLE(redsocks) +
 #       WARP_GOOGLE_X6(IPv6回落)，全局 WARP 服务始终保持运行。
-#    2. Gemini 三域名精准动态分流:
-#       - 默认 DIRECT；仅 gemini.google.com 明确地区受限时启用 WARP_GEMINI + SNI 精确匹配
-#       - accounts.google.com / www.google.com / 其他 Google 子域名永不进 WARP
+#    2. Google 系动态分流:
+#       - 默认 DIRECT；直连访问 aistudio.google.com 被跳转到 /docs/available-regions 时, 整个 Google 系切到 WARP
 #       - 30~60 分钟独立随机检测；连续两轮独立直连确认恢复后回归 DIRECT
-#       - WARP 出口受限自动轮换 Endpoint（游标轮询 + 备份回滚 + 全败暂留 WARP）
+#       - WARP 出口仍受限自动轮换 Endpoint（游标轮询 + 备份回滚 + 全败暂留 WARP）, 成功后重启 WARP 相关服务
 # =============================================================================
 
 trap '' HUP
@@ -47,7 +52,7 @@ show_banner() {
     [ -t 1 ] && clear
     echo -e "${CYAN}"
     echo "╔══════════════════════════════════════════════════════╗"
-    echo "║   WARP 一键脚本 v2.4 - Gemini 直连优先 & 精准动态分流  ║"
+    echo "║   WARP 一键脚本 v2.5 - Google 直连优先 & 动态全走 WARP ║"
     echo "║   extra.list 稳定保留 · 防竞态锁 · 游标轮换 · 随机检测 ║"
     echo "╚══════════════════════════════════════════════════════╝"
     echo -e "${NC}"
@@ -123,10 +128,11 @@ write_python_modules() {
     cat > "$LIB_DIR/sni_proxy.py" << 'SNI_EOF'
 #!/usr/bin/env python3
 """
-Lightweight TLS SNI & HTTP Host transparent router for exact Gemini hostnames.
-- Exact match in ALLOWED_HOSTS -> SOCKS5 (127.0.0.1:PROXY_PORT, Cloudflare WARP)
-- Everything else (e.g. accounts.google.com / www.google.com sharing IPs)
-  or unparsed SNI -> DIRECT with SO_MARK(DIRECT_MARK) to bypass iptables redirect.
+Transparent TCP forwarder for Google traffic (WARP mode).
+iptables redirects TCP 80/443 destined to Google IP ranges here; every connection is forwarded
+through Cloudflare WARP (SOCKS5 127.0.0.1:PROXY_PORT). TLS SNI / HTTP Host is parsed only to give
+WARP a hostname (ATYP=3); if unavailable the original destination IPv4 (ATYP=1) is used.
+Connections carrying SO_MARK(DIRECT_MARK) never reach this process (nat chain RETURNs them).
 """
 import asyncio
 import json
@@ -138,12 +144,6 @@ import time
 
 SO_ORIGINAL_DST = 80
 SO_MARK = 36
-
-ALLOWED_HOSTS = frozenset({
-    "gemini.google.com",
-    "aistudio.google.com",
-    "generativelanguage.googleapis.com",
-})
 
 CONF_FILE = "/etc/warp-google/warp-google.conf"
 STATS_FILE = "/run/warp-google/sni-stats.json"
@@ -313,7 +313,15 @@ async def read_initial_payload(reader: asyncio.StreamReader, orig_port: int):
     return bytes(buf), parse_http_host(bytes(buf))
 
 
-async def open_socks5(host: str, port: int):
+def socks_connect_request(host, orig_ip: str, port: int) -> bytes:
+    """有可用域名(SNI/Host)时用域名(ATYP=3, 由 WARP 侧解析); 否则使用原始目标 IPv4(ATYP=1)。"""
+    if host and host.isascii() and 0 < len(host) <= 255:
+        hb = host.encode("ascii")
+        return b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", port)
+    return b"\x05\x01\x00\x01" + socket.inet_aton(orig_ip) + struct.pack("!H", port)
+
+
+async def open_socks5(host, port: int, orig_ip: str = "0.0.0.0"):
     reader, writer = await asyncio.wait_for(
         asyncio.open_connection("127.0.0.1", CFG["PROXY_PORT"]), timeout=10.0
     )
@@ -323,8 +331,7 @@ async def open_socks5(host: str, port: int):
         resp = await asyncio.wait_for(reader.readexactly(2), timeout=5.0)
         if resp != b"\x05\x00":
             raise ConnectionError(f"SOCKS5 auth rejected: {resp!r}")
-        hb = host.encode("ascii")
-        req = b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", port)
+        req = socks_connect_request(host, orig_ip, port)
         writer.write(req)
         await writer.drain()
         hdr = await asyncio.wait_for(reader.readexactly(4), timeout=10.0)
@@ -341,19 +348,6 @@ async def open_socks5(host: str, port: int):
         return reader, writer
     except Exception:
         writer.close()
-        raise
-
-
-async def open_direct_marked(orig_ip: str, orig_port: int):
-    loop = asyncio.get_running_loop()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setblocking(False)
-    sock.setsockopt(socket.SOL_SOCKET, SO_MARK, CFG["DIRECT_MARK"])
-    try:
-        await asyncio.wait_for(loop.sock_connect(sock, (orig_ip, orig_port)), timeout=10.0)
-        return await asyncio.open_connection(sock=sock)
-    except Exception:
-        sock.close()
         raise
 
 
@@ -393,17 +387,10 @@ async def handle_client(c_reader: asyncio.StreamReader, c_writer: asyncio.Stream
             return
 
         initial, host = await read_initial_payload(c_reader, orig_port)
-        use_warp = bool(host and host in ALLOWED_HOSTS)
-
-        if use_warp:
-            STATS["warp_total"] += 1
-            STATS["warp_hosts"][host] = STATS["warp_hosts"].get(host, 0) + 1
-            u_reader, u_writer = await open_socks5(host, orig_port)
-        else:
-            key = host or f"unknown:{orig_ip}"
-            STATS["direct_total"] += 1
-            STATS["direct_hosts"][key] = STATS["direct_hosts"].get(key, 0) + 1
-            u_reader, u_writer = await open_direct_marked(orig_ip, orig_port)
+        key = host or f"unknown:{orig_ip}"
+        STATS["warp_total"] += 1
+        STATS["warp_hosts"][key] = STATS["warp_hosts"].get(key, 0) + 1
+        u_reader, u_writer = await open_socks5(host, orig_port, orig_ip)
 
         set_nodelay(u_writer)
         flush_stats(force=False)
@@ -500,7 +487,7 @@ PROBE_DOMAIN = "aistudio.google.com"
 PROBE_URL = "https://aistudio.google.com/"
 REGION_BLOCK_PATH = "/docs/available-regions"
 TARGET_DOMAINS = (PROBE_DOMAIN,)
-NON_WARP_VERIFY_DOMAINS = ("accounts.google.com", "www.google.com")
+GOOGLE_SPOT_DOMAINS = ("accounts.google.com", "www.google.com")
 
 MAX_BODY = 2 * 1024 * 1024
 
@@ -1046,7 +1033,7 @@ def enable_gemini_warp():
     if not wait_sni_ready(5.0):
         run_cmd(["systemctl", "stop", "warp-sni"])
         return False, f"warp-sni 监听端口 {CFG['SNI_PORT']} 未就绪"
-    rc2, out2, err2 = run_cmd([ENGINE, "gemini-rules-on"])
+    rc2, out2, err2 = run_cmd([ENGINE, "gemini-rules-on"], timeout=90)
     if rc2 != 0:
         run_cmd(["systemctl", "stop", "warp-sni"])
         return False, f"WARP_GEMINI 规则挂载失败: {out2} {err2}"
@@ -1064,7 +1051,7 @@ def verify_unmarked_connectivity():
     for d in TARGET_DOMAINS:
         res[d] = probe_single_domain(d, mark=0, socks_port=0, retries=1)
     non_warp = {}
-    for d in NON_WARP_VERIFY_DOMAINS:
+    for d in GOOGLE_SPOT_DOMAINS:
         try:
             r = http_fetch(f"https://{d}/generate_204" if d == "www.google.com" else f"https://{d}/",
                            mark=0, socks_port=0, max_redirects=2, timeout=8)
@@ -1167,7 +1154,7 @@ def restore_boot_state():
                 ok, err = enable_gemini_warp()
                 if ok:
                     st["mode"] = "WARP"
-                    LOG.info("重启/启动恢复状态: WARP (已启用三域名精准 SNI 分流)")
+                    LOG.info("重启/启动恢复状态: WARP (Google 全系走 WARP)")
                 else:
                     disable_gemini_warp()
                     st["mode"] = "ERROR"
@@ -1179,7 +1166,7 @@ def restore_boot_state():
         else:
             disable_gemini_warp()
             st["mode"] = "DIRECT"
-            LOG.info("启动默认/恢复状态: DIRECT (三域名全部直连，全局 WARP 与 extra.list 规则不受影响)")
+            LOG.info("启动默认/恢复状态: DIRECT (Google 全系直连，全局 WARP 与 extra.list 规则不受影响)")
         save_state(st, backup_first=False)
 
 
@@ -1197,7 +1184,7 @@ def switch_to_warp(st: dict, why: str):
     """DIRECT -> WARP。返回 quick(是否需要快速重试)。"""
     st["mode"] = "SWITCHING"
     save_state(st, backup_first=True)
-    LOG.warning("准备仅对三域名启用 WARP 精准分流 (依据: %s)...", why)
+    LOG.warning("准备将 Google 全系切换为走 WARP (依据: %s)...", why)
     if not check_warp_trace():
         st["mode"] = "ERROR"
         st["last_error"] = "WARP SOCKS5 代理不可用，保留 DIRECT 防断网"
@@ -1219,7 +1206,7 @@ def switch_to_warp(st: dict, why: str):
     st["last_warp_result"] = w_probe
     e2e, non_warp = verify_unmarked_connectivity()
     LOG.info(
-        "已切换至 WARP | WARP_IP=%s | WARP出口判定=%s | 端到端(经SNI分流)=%s | 非WARP抽检=%s",
+        "已切换至 WARP | WARP_IP=%s | WARP出口判定=%s | 端到端(aistudio)=%s | Google抽检(经WARP)=%s",
         w_probe["egress_ip"] or "?", w_probe["verdict"],
         {k: v["category"] for k, v in e2e.items()}, non_warp,
     )
@@ -1295,7 +1282,7 @@ def run_check_round():
                         LOG.error("WARP_GEMINI 规则异常，已临时放行: %s", err)
                 else:
                     disable_gemini_warp()
-                    st["last_error"] = "WARP 代理暂不可用，三域名临时放行直连"
+                    st["last_error"] = "WARP 代理暂不可用，Google 全系临时放行直连"
                     quick = True
                     LOG.warning(st["last_error"])
 
@@ -1343,7 +1330,7 @@ def run_check_round():
                         st["direct_recover_streak"] = 0
                         st["last_error"] = ""
                         LOG.info(
-                            "直连连续两次独立确认恢复，已关闭三域名 WARP 分流回归 DIRECT (全局 WARP 与 extra.list 保持运行) | 验证=%s | 非WARP=%s",
+                            "直连连续两次独立确认恢复，已关闭 Google 全系 WARP 分流回归 DIRECT (全局 WARP 与 extra.list 保持运行) | 验证=%s | Google抽检(直连)=%s",
                             {k: v["category"] for k, v in e2e.items()}, non_warp,
                         )
                 else:
@@ -1447,11 +1434,11 @@ def cmd_force(target: str):
                 print(f"启用失败: {err}")
                 return 1
             st.update(mode="WARP", last_valid_mode="WARP", direct_recover_streak=0, last_error="", manual="WARP")
-            print("Gemini 三域名已手动锁定为 WARP 模式(按 SNI 精准分流)。自动检测不会再把它切回直连。")
+            print("Google 全系已手动锁定为 WARP 模式(全部走 WARP)。自动检测不会再把它切回直连。")
         else:
             disable_gemini_warp()
             st.update(mode="DIRECT", last_valid_mode="DIRECT", direct_recover_streak=0, last_error="", manual="DIRECT")
-            print("Gemini 三域名已手动锁定为 直连(DIRECT)。自动检测不会再把它切到 WARP。")
+            print("Google 全系已手动锁定为 直连(DIRECT)。自动检测不会再把它切到 WARP。")
         save_state(st, backup_first=True)
         return 0
     finally:
@@ -1460,7 +1447,7 @@ def cmd_force(target: str):
 
 def cmd_mode_label():
     st = load_state()
-    base = "WARP 模式(三域名精准分流)" if st.get("last_valid_mode") == "WARP" else "直连模式(DIRECT)"
+    base = "WARP 模式(Google 全系走 WARP)" if st.get("last_valid_mode") == "WARP" else "直连模式(DIRECT)"
     print(f"{base} [{'手动锁定' if st.get('manual') else '自动检测'}]")
 
 
@@ -1539,7 +1526,7 @@ def cmd_debug():
     _dbg_one("DIRECT", mark=CFG["DIRECT_MARK"])
     print(f"\n[WARP SOCKS5 127.0.0.1:{CFG['PROXY_PORT']}] 代理可用: {check_warp_trace()}  出口 IP: {get_egress_ip(socks_port=CFG['PROXY_PORT']) or '?'}")
     _dbg_one("WARP", socks_port=CFG["PROXY_PORT"])
-    print("\n判读: DIRECT 为 GEO_BLOCKED => 下一轮检测会自动切 WARP; 也可立即手动切换: warp gemini-on  (切回直连: warp gemini-off)")
+    print("\n判读: DIRECT 为 GEO_BLOCKED => 下一轮检测会自动切 WARP; 也可立即手动切换: warp google-on  (切回直连: warp google-off)")
 
 
 if __name__ == "__main__":
@@ -1581,9 +1568,9 @@ write_engine() {
     write_python_modules
     cat > "$ENGINE" << 'ENGINE_EOF'
 #!/usr/bin/env bash
-# WARP-GOOGLE-ENGINE v2.4
+# WARP-GOOGLE-ENGINE v2.5
 # extra.list 非 Google 分流走 WARP_GOOGLE + redsocks(12345) + WARP_GOOGLE_X6(IPv6回落)
-# Gemini 三域名由 gemini_mgr.py + sni_proxy.py 精准动态管理
+# Google 系(WARP 模式下全部走 WARP)由 gemini_mgr.py + sni_proxy.py 动态管理
 
 CONF_DIR=/etc/warp-google
 LIB_DIR=/usr/local/lib/warp-google
@@ -1601,12 +1588,15 @@ CHAIN=WARP_GOOGLE         # nat/OUTPUT : extra.list TCP 重定向到 redsocks
 CHAIN_F=WARP_GOOGLE_F     # filter/OUTPUT : extra.list 拒绝 UDP 443
 CHAIN_X6=WARP_GOOGLE_X6   # ip6tables filter/OUTPUT : 仅对 extra.list 域名阻断 IPv6，强制回落 IPv4
 CHAIN_6=WARP_GOOGLE6      # v2.0 遗留 Google IPv6 屏蔽链(v2.4 清理)
-CHAIN_G=WARP_GEMINI       # nat/OUTPUT : Gemini 三域名 IP 重定向到 SNI 分发器
-CHAIN_GF=WARP_GEMINI_F    # filter/OUTPUT : Gemini 三域名 IP 拒绝 UDP 443
-CHAIN_G6=WARP_GEMINI6     # ip6tables filter/OUTPUT : 仅三域名 AAAA(仅 WARP 模式挂载)
+CHAIN_G=WARP_GEMINI       # nat/OUTPUT : Google IP 段 80/443 重定向到分发器(WARP 模式; 链名沿用旧版以便升级清理)
+CHAIN_GF=WARP_GEMINI_F    # filter/OUTPUT : Google IP 段拒绝 UDP 443(QUIC 回落 TCP)
+CHAIN_G6=WARP_GEMINI6     # ip6tables filter/OUTPUT : Google IPv6 段 80/443 拒绝(回落 IPv4, 仅 WARP 模式挂载)
 
 STATE_DIR=/run/warp-google
-GEMINI_HOSTS="gemini.google.com aistudio.google.com generativelanguage.googleapis.com"
+GEMINI_HOSTS="gemini.google.com aistudio.google.com generativelanguage.googleapis.com"   # 额外解析, 与 Google IP 段取并集
+# Google 官方 IP 段离线兜底(抓取 goog.json 失败且无缓存时使用)
+GOOGLE_RANGES_FALLBACK_V4="64.233.160.0/19 66.102.0.0/20 66.249.64.0/19 72.14.192.0/18 74.125.0.0/16 108.177.0.0/17 142.250.0.0/15 172.217.0.0/16 172.253.0.0/16 173.194.0.0/16 192.178.0.0/15 209.85.128.0/17 216.58.192.0/19 216.239.32.0/19"
+GOOGLE_RANGES_FALLBACK_V6="2001:4860::/32 2404:6800::/32 2607:f8b0::/32 2800:3f0::/32 2a00:1450::/32 2c0f:fb50::/32"
 EXCLUDES="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
 EXCLUDES_GEMINI="$EXCLUDES 162.159.0.0/16 188.114.96.0/20"
 WARP_DOMAINS="api.cloudflareclient.com engage.cloudflareclient.com connectivity.cloudflareclient.com zero-trust-client.cloudflareclient.com"
@@ -1761,6 +1751,42 @@ collect_gemini_v6() {
     done | grep -E '^[0-9a-fA-F:]+$' | sort -u
 }
 
+# 输出 Google 官方公布的 IP 段(IPv4+IPv6, 每行一个)。优先 goog.json(缓存 7 天), 失败用内置兜底。
+google_ranges() {
+    local c="$CONF_DIR/google-ranges.txt" failm="$STATE_DIR/google-ranges.fail" tmp="" now age=999999999 fage=999999999
+    now=$(date +%s)
+    [ -s "$c" ] && age=$(( now - $(stat -c %Y "$c" 2>/dev/null || echo 0) ))
+    [ -f "$failm" ] && fage=$(( now - $(stat -c %Y "$failm" 2>/dev/null || echo 0) ))
+    if [ "$age" -gt 604800 ] && [ "$fage" -gt 3600 ]; then
+        mkdir -p "$STATE_DIR"
+        tmp=$(mktemp "$STATE_DIR/.gr.XXXXXX") || tmp=""
+        if [ -n "$tmp" ] && curl -fsS -m 12 --connect-timeout 5 https://www.gstatic.com/ipranges/goog.json 2>/dev/null \
+            | python3 -c 'import sys, json
+for p in json.load(sys.stdin).get("prefixes", []):
+    v = p.get("ipv4Prefix") or p.get("ipv6Prefix")
+    if v:
+        print(v)' > "$tmp" 2>/dev/null && [ "$(wc -l < "$tmp")" -ge 20 ]; then
+            mv -f "$tmp" "$c"; rm -f "$failm"
+        else
+            [ -n "$tmp" ] && rm -f "$tmp"
+            touch "$failm"
+        fi
+    fi
+    if [ -s "$c" ]; then
+        cat "$c"
+    else
+        printf '%s\n' $GOOGLE_RANGES_FALLBACK_V4 $GOOGLE_RANGES_FALLBACK_V6
+    fi
+}
+
+collect_google_v4() {
+    { google_ranges | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$'; collect_gemini_v4; } | sort -u
+}
+
+collect_google_v6() {
+    { google_ranges | grep -E '^[0-9a-fA-F:]+/[0-9]+$'; collect_gemini_v6; } | sort -u
+}
+
 warp_endpoints() {
     local d ep
     for d in $WARP_DOMAINS; do getent ahostsv4 "$d" 2>/dev/null | awk '{print $1}'; done
@@ -1852,9 +1878,9 @@ rules_off_extra() {
 gemini_rules_on() {
     command -v iptables-restore >/dev/null 2>&1 || return 1
     local f4 ff f6 targets eps n t t6 targets6
-    targets=$(collect_gemini_v4)
+    targets=$(collect_google_v4)
     if [ -z "$targets" ]; then
-        say "${RED}无法解析 Gemini 三域名 IPv4${NC}"; return 1
+        say "${RED}无法获取 Google IPv4 地址段${NC}"; return 1
     fi
     f4=$(mktemp); ff=$(mktemp); f6=$(mktemp)
     eps=$(warp_endpoints | sort -u)
@@ -1883,13 +1909,13 @@ gemini_rules_on() {
     iptables -w -C OUTPUT -p udp --dport 443 -j "$CHAIN_GF" 2>/dev/null || iptables -w -I OUTPUT 1 -p udp --dport 443 -j "$CHAIN_GF" 2>/dev/null
 
     if [ "$BLOCK_IPV6" = 1 ] && has_v6 && has_v4_default; then
-        targets6=$(collect_gemini_v6)
+        targets6=$(collect_google_v6)
         if [ -n "$targets6" ]; then
             { echo "*filter"; echo ":$CHAIN_G6 - [0:0]"
               echo "-A $CHAIN_G6 -m mark --mark $DIRECT_MARK -j RETURN"
               for t6 in $targets6; do
-                  echo "-A $CHAIN_G6 -d $t6 -p tcp -j REJECT --reject-with tcp-reset"
-                  echo "-A $CHAIN_G6 -d $t6 -p udp -j REJECT --reject-with icmp6-port-unreachable"
+                  echo "-A $CHAIN_G6 -d $t6 -p tcp -m multiport --dports 80,443 -j REJECT --reject-with tcp-reset"
+                  echo "-A $CHAIN_G6 -d $t6 -p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable"
               done
               echo "COMMIT"; } > "$f6"
             if restore ip6tables-restore "$f6"; then
@@ -2027,11 +2053,11 @@ first_extra_domain() {
 
 cmd_test() {
     local code hits_extra hits_gemini test_extra
-    say "${CYAN}── 连通性及精准分流测试 ──${NC}"
+    say "${CYAN}── 连通性及 Google 分流测试 ──${NC}"
     code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' https://www.google.com/generate_204)
-    [ "$code" = 204 ] && say "${GREEN}✓ www.google.com (generate_204): $code (保持非 WARP 原有出口)${NC}" || say "${RED}✗ www.google.com: ${code:-无响应}${NC}"
+    [ "$code" = 204 ] && say "${GREEN}✓ www.google.com (generate_204): $code (WARP 模式下经 WARP 出口, 直连模式下为本机出口)${NC}" || say "${RED}✗ www.google.com: ${code:-无响应}${NC}"
     code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' https://accounts.google.com/)
-    say "  accounts.google.com 状态码: ${code:-无响应} (保持非 WARP 原有出口)"
+    say "  accounts.google.com 状态码: ${code:-无响应} (WARP 模式下经 WARP 出口, 直连模式下为本机出口)"
     code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' https://gemini.google.com/)
     say "  gemini.google.com 状态码: ${code:-无响应}"
     code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' https://aistudio.google.com/)
@@ -2050,10 +2076,10 @@ cmd_test() {
     fi
     if gemini_rules_present; then
         hits_gemini=$(iptables -w -t nat -L "$CHAIN_G" -nv 2>/dev/null | awk '/REDIRECT/ && $1+0>0 {c++} END{print c+0}')
-        say "  Gemini 精准 nat 规则(WARP_GEMINI): 已启用, 已命中规则数: $hits_gemini"
+        say "  Google 全系 nat 规则(WARP_GEMINI): 已启用(WARP 模式), 已命中规则数: $hits_gemini"
         [ -f "$STATE_DIR/sni-stats.json" ] && say "  SNI 分发统计: $(cat "$STATE_DIR/sni-stats.json")"
     else
-        say "  Gemini 精准 nat 规则(WARP_GEMINI): 未启用 (当前走 DIRECT 直连)"
+        say "  Google 全系 nat 规则(WARP_GEMINI): 未启用 (当前 Google 走 DIRECT 直连)"
     fi
 }
 
@@ -2076,15 +2102,15 @@ cmd_status() {
     else
         say "  ${RED}未启用${NC}"
     fi
-    say "${YELLOW}【Gemini 精准动态分流 (WARP_GEMINI -> SNI 精确匹配)】${NC}"
+    say "${YELLOW}【Google 系动态分流 (WARP_GEMINI -> 全部走 WARP)】${NC}"
     if gemini_rules_present; then
         say "  ${GREEN}WARP 模式已启用${NC}: $(iptables -w -t nat -S "$CHAIN_G" 2>/dev/null | grep -c REDIRECT) 条重定向规则"
     else
-        say "  ${CYAN}DIRECT 直连模式${NC} (未挂载 Gemini 劫持规则)"
+        say "  ${CYAN}DIRECT 直连模式${NC} (未挂载 Google 重定向规则)"
     fi
     say "${YELLOW}【Endpoint 切换后动作 / 防循环保护】${NC}"
     python3 "$LIB_DIR/gemini_mgr.py" restart-status 2>/dev/null | sed 's/^/  /'
-    say "${YELLOW}【Gemini 状态机详情】${NC}"
+    say "${YELLOW}【Google 动态分流状态机详情】${NC}"
     python3 "$LIB_DIR/gemini_mgr.py" status 2>/dev/null || say "  尚无状态记录"
 }
 
@@ -2115,7 +2141,7 @@ cmd_autostart() {
 }
 
 cmd_update() {
-    say "${YELLOW}! v2.4 中 Gemini 采用三域名 SNI 精准动态匹配，google.list/google6.list 不再用于路由。${NC}"
+    say "${YELLOW}! v2.5 中 Google 系由动态状态机统一管理(WARP 模式下全部走 WARP)，google.list/google6.list 不再用于路由。${NC}"
     return 0
 }
 
@@ -2194,7 +2220,7 @@ cmd_uninstall() {
 
 usage() {
     cat << EOF
-WARP 管理工具 v2.4
+WARP 管理工具 v2.5
 
 用法: warp <命令>
 
@@ -2207,10 +2233,11 @@ WARP 管理工具 v2.4
   gemini-status  查看 Gemini 状态机 JSON 详情
   gemini-check   立即执行一轮带锁的 Gemini 健康检测
   gemini-debug   诊断: 分别经"直连"和"WARP"访问 aistudio.google.com, 打印跳转链与判定
-  gemini-on      手动切换 Gemini 三域名为 WARP 模式 (精准 SNI 分流, 锁定, 不再被自动检测改回)
-  gemini-off     手动切换 Gemini 三域名为 直连模式 (DIRECT, 锁定, 不再被自动检测改成 WARP)
-  gemini-auto    取消手动锁定, 恢复自动检测切换
-  gemini-mode    显示 Gemini 当前模式(及是否手动锁定)
+  google-on      手动切换为 WARP 模式: Google 系全部走 WARP (锁定, 不再被自动检测改回)   [别名 gemini-on]
+  google-off     手动切换为 直连模式 (锁定, 不再被自动检测改成 WARP)                    [别名 gemini-off]
+  google-auto    取消手动锁定, 恢复自动检测切换                                         [别名 gemini-auto]
+  google-mode    显示当前模式(及是否手动锁定)                                           [别名 gemini-mode]
+  google-ranges  显示/刷新 Google 官方 IP 段(goog.json 缓存 7 天)
   endpoints      列出候选 Endpoint (来自 endpoints.list) 并标出当前使用的
   endpoint-set   手动切换 Endpoint: warp endpoint-set <IP:Port|default>
   restart-warp   重启 WARP 相关服务 (warp-svc / redsocks / sni / 检测守护)
@@ -2241,15 +2268,16 @@ case "${1:-}" in
     rules-on)          rules_on ;;
     rules-off)         rules_off ;;
     gemini-rules-on)   gemini_rules_on ;;
+    google-ranges)     google_ranges ;;
     gemini-rules-off)  gemini_rules_off ;;
     gemini-status)     python3 "$LIB_DIR/gemini_mgr.py" status ;;
     gemini-check)      python3 "$LIB_DIR/gemini_mgr.py" once ;;
     gemini-debug)      python3 "$LIB_DIR/gemini_mgr.py" debug ;;
-    gemini-on)         python3 "$LIB_DIR/gemini_mgr.py" force-warp ;;
-    gemini-off)        python3 "$LIB_DIR/gemini_mgr.py" force-direct ;;
+    gemini-on|google-on)       python3 "$LIB_DIR/gemini_mgr.py" force-warp ;;
+    gemini-off|google-off)     python3 "$LIB_DIR/gemini_mgr.py" force-direct ;;
     autostart)         cmd_autostart "${2:-status}" ;;
-    gemini-auto)       python3 "$LIB_DIR/gemini_mgr.py" force-auto ;;
-    gemini-mode)       python3 "$LIB_DIR/gemini_mgr.py" mode-label ;;
+    gemini-auto|google-auto)   python3 "$LIB_DIR/gemini_mgr.py" force-auto ;;
+    gemini-mode|google-mode)   python3 "$LIB_DIR/gemini_mgr.py" mode-label ;;
     endpoints)         python3 "$LIB_DIR/gemini_mgr.py" endpoints ;;
     endpoint-set)      python3 "$LIB_DIR/gemini_mgr.py" set-endpoint "${2:-}" ;;
     restart-warp)      cmd_restart_warp ;;
@@ -2532,7 +2560,7 @@ EOF
 
     cat > /etc/systemd/system/warp-sni.service << EOF
 [Unit]
-Description=WARP Gemini exact SNI/Host dispatcher
+Description=WARP Google transparent forwarder (SNI/Host aware)
 After=network-online.target warp-svc.service
 BindsTo=warp-svc.service
 
@@ -2587,7 +2615,7 @@ EOF
 
     cat > /etc/systemd/system/warp-gemini.service << EOF
 [Unit]
-Description=WARP Gemini Direct-First Dynamic Router & Random Scheduler (30-60m)
+Description=WARP Google Direct-First Dynamic Router & Random Scheduler (30-60m)
 After=network-online.target warp-svc.service warp-google.service
 Wants=network-online.target warp-google.service
 StartLimitIntervalSec=0
@@ -2651,10 +2679,11 @@ do_install() {
     echo
     "$ENGINE" test
     echo
-    ok "安装/更新完成！extra.list 走 WARP 已校验，Gemini 默认为 DIRECT 直连(检测到受限会自动切 WARP)。"
+    ok "安装/更新完成！extra.list 走 WARP 已校验，Google 系默认 DIRECT 直连(检测到 Gemini 受限会自动整体切到 WARP)。"
+    "$ENGINE" google-ranges > /dev/null 2>&1 || true     # 预取 Google 官方 IP 段缓存(失败则使用内置兜底)
     "$ENGINE" autostart status
     echo
-    echo -e "日志: ${CYAN}warp gemini-logs${NC} | 状态: ${CYAN}warp status${NC} | 诊断: ${CYAN}warp gemini-debug${NC} | 手动切换: ${CYAN}warp gemini-on / gemini-off${NC}"
+    echo -e "日志: ${CYAN}warp gemini-logs${NC} | 状态: ${CYAN}warp status${NC} | 诊断: ${CYAN}warp gemini-debug${NC} | 手动切换: ${CYAN}warp google-on / google-off${NC}"
     echo -e "Endpoint 自动切换后动作: ${CYAN}$(conf_keep ENDPOINT_SWITCH_ACTION restart)${NC} (重启 WARP 相关服务; 修改: $CONF_DIR/warp-google.conf 中 ENDPOINT_SWITCH_ACTION=restart|none ，改后执行 warp restart)"
     echo -e "回滚: ${CYAN}warp rollback${NC}"
 }
@@ -2681,17 +2710,17 @@ menu_gemini() {
     [ -x "$ENGINE" ] || { err "尚未安装"; return; }
     local c
     while true; do
-        echo -e "${YELLOW}Gemini 当前模式: $("$ENGINE" gemini-mode)${NC}"
-        echo -e "  ${GREEN}1.${NC} 切换为 WARP 模式 (三域名按 SNI 精准走 WARP, 手动锁定)"
-        echo -e "  ${GREEN}2.${NC} 切换为 直连模式 (DIRECT, 手动锁定)"
+        echo -e "${YELLOW}Google 当前模式: $("$ENGINE" google-mode)${NC}"
+        echo -e "  ${GREEN}1.${NC} 切换为 WARP 模式 (Google 系全部走 WARP, 手动锁定)"
+        echo -e "  ${GREEN}2.${NC} 切换为 直连模式 (Google 系全部直连, 手动锁定)"
         echo -e "  ${GREEN}3.${NC} 取消手动锁定, 恢复自动检测切换"
         echo -e "  ${GREEN}0.${NC} 返回\n"
         read -r -p "请选择 [0-3]: " c < /dev/tty || return
         echo
         case $c in
-            1) "$ENGINE" gemini-on ;;
-            2) "$ENGINE" gemini-off ;;
-            3) "$ENGINE" gemini-auto ;;
+            1) "$ENGINE" google-on ;;
+            2) "$ENGINE" google-off ;;
+            3) "$ENGINE" google-auto ;;
             0) return ;;
             *) err "无效选项" ;;
         esac
@@ -2735,7 +2764,7 @@ show_menu() {
     local choice
     while true; do
         echo -e "${YELLOW}请选择操作:${NC}\n"
-        echo -e "  ${GREEN}1.${NC} 安装 / 增量升级 WARP (v2.4 稳定版)"
+        echo -e "  ${GREEN}1.${NC} 安装 / 增量升级 WARP (v2.5 稳定版)"
         echo -e "  ${GREEN}2.${NC} 卸载 WARP"
         echo -e "  ${GREEN}3.${NC} 查看状态 / 测试"
         echo -e "  ${GREEN}4.${NC} 重启服务"
@@ -2744,7 +2773,7 @@ show_menu() {
         echo -e "  ${GREEN}7.${NC} 回滚至上一次备份"
         echo -e "  ${GREEN}8.${NC} 开机自启动: 开启并查看状态"
         echo -e "  ${GREEN}9.${NC} Gemini 诊断 (直连 vs WARP 判定依据)"
-        echo -e "  ${GREEN}10.${NC} Gemini 手动切换: WARP 模式 / 直连模式 / 恢复自动"
+        echo -e "  ${GREEN}10.${NC} Google 全系手动切换: 走 WARP / 直连 / 恢复自动"
         echo -e "  ${GREEN}11.${NC} 手动选择 WARP Endpoint (每个候选一个选项)"
         echo -e "  ${GREEN}0.${NC} 退出\n"
         read -r -p "请输入选项 [0-11]: " choice < /dev/tty || exit 0
