@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  WARP 一键脚本 v2.5 —— Cloudflare 官方客户端 + Google 系动态全走 WARP
+#  WARP 一键脚本 v2.6 —— Cloudflare 官方客户端 + Google 系动态全走 WARP
 #
-#  v2.5 变更:
+#  v2.6 变更:
+#    - 重做 Gemini 地区限制识别(此前"永远判可用"): 不再依赖单一的 aistudio 跳转, 改为多信号:
+#        1) gemini.google.com 首页标记 45631641,null,true(可用) / false(受限)
+#        2) 首页内 Google 识别的出口国家码 ,2,1,200,"XXX" 命中不支持名单(GEMINI_UNSUPPORTED_COUNTRIES)
+#           (取不到时依次用 jules/opal/flow.google.com 取国家码)
+#        3) aistudio.google.com 被跳转到 /docs/available-regions
+#        4) 直连无决定性证据时, 与 WARP 出口同一页面差分对照(WARP 可用而直连无正向标记 => 直连受限)
+#      回切 DIRECT 需要"正向证据"(标记为 true), 不再把"没发现问题"当作可用。
+#    - warp gemini-debug 打印全部判定依据并保存原始页面; 日志每轮输出各信号取值
+#    - 新增 warp endpoint-test: 逐个自动测试全部候选 Endpoint 并在菜单第 11 项标出可用/受限/连不上
+#
+#  v2.5 变更(沿用):
 #    - 取消"仅 Gemini 三域名"分流: WARP 模式下 Google 系(Google 官方公布的 IP 段, 80/443 TCP)全部走 WARP。
 #      IP 段来源: https://www.gstatic.com/ipranges/goog.json (缓存 7 天), 抓取失败时使用内置主要网段兜底;
 #      QUIC(UDP 443) 拒绝以回落 TCP, Google IPv6(80/443) 拒绝以回落 IPv4。
-#    - 触发条件/回切/手动切换/Endpoint 轮换逻辑不变, 作用范围由"三域名"扩大为"Google 全系"。
 #
 #  v2.4 变更(沿用):
-#    - Gemini 可用性判据为唯一标准: 访问 https://aistudio.google.com/ 被跳转到
-#      https://aistudio.google.com/docs/available-regions => unavailable(受限, 切 WARP / 轮换 Endpoint);
-#      其他任何情况一律视为 available。
 #    - WARP 代理未就绪时 2 分钟快速重试(不再空等 30~60 分钟)
 #    - 修复 IP 缓存被 tee 截断的竞态
 #    - 开机自启动(warp autostart on|off|status)
@@ -23,7 +30,7 @@
 #    1. 非 Google 系 (extra.list): 完整保留原版解析机制 + WARP_GOOGLE(redsocks) +
 #       WARP_GOOGLE_X6(IPv6回落)，全局 WARP 服务始终保持运行。
 #    2. Google 系动态分流:
-#       - 默认 DIRECT；直连访问 aistudio.google.com 被跳转到 /docs/available-regions 时, 整个 Google 系切到 WARP
+#       - 默认 DIRECT；多信号判定 Gemini 受限(或与 WARP 出口差分对照直连不可用)时, 整个 Google 系切到 WARP
 #       - 30~60 分钟独立随机检测；连续两轮独立直连确认恢复后回归 DIRECT
 #       - WARP 出口仍受限自动轮换 Endpoint（游标轮询 + 备份回滚 + 全败暂留 WARP）, 成功后重启 WARP 相关服务
 # =============================================================================
@@ -52,7 +59,7 @@ show_banner() {
     [ -t 1 ] && clear
     echo -e "${CYAN}"
     echo "╔══════════════════════════════════════════════════════╗"
-    echo "║   WARP 一键脚本 v2.5 - Google 直连优先 & 动态全走 WARP ║"
+    echo "║   WARP 一键脚本 v2.6 - Google 直连优先 & 动态全走 WARP ║"
     echo "║   extra.list 稳定保留 · 防竞态锁 · 游标轮换 · 随机检测 ║"
     echo "╚══════════════════════════════════════════════════════╝"
     echo -e "${NC}"
@@ -480,14 +487,28 @@ UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-# Gemini 是否可用的唯一判据:
-#   访问 https://aistudio.google.com/ 时被跳转到 https://aistudio.google.com/docs/available-regions => unavailable(地区受限)
-#   其他任何情况(200/403/429/验证码/同意页/登录页/网络错误...)一律视为 available
+# Gemini 地区限制判定(多信号, v2.6):
+#   1) gemini.google.com 首页: 标记 45631641,null,true=可用 / 45631641,null,false=受限
+#   2) 首页内 Google 识别的出口国家码 ,2,1,200,"XXX" (取不到时依次尝试 jules/opal/flow.google.com) 命中不支持名单=受限
+#   3) aistudio.google.com 被跳转到 /docs/available-regions = 受限
+#   4) 以上都无决定性证据(UNKNOWN)时, 与 WARP 出口的同一页面做差分对照(WARP 有正向标记而直连没有 => 直连受限)
 PROBE_DOMAIN = "aistudio.google.com"
 PROBE_URL = "https://aistudio.google.com/"
+GEMINI_URL = "https://gemini.google.com/"
 REGION_BLOCK_PATH = "/docs/available-regions"
+COUNTRY_FALLBACK_HOSTS = ("jules.google.com", "opal.google.com", "flow.google.com")
+FLAG_POS = "45631641,null,true"
+FLAG_NEG = "45631641,null,false"
+COUNTRY_RE = re.compile(r',2,1,200,"([A-Z]{3})"')
+UNSUPPORTED_PHRASES = (
+    "isn't currently supported in your country", "isn\u2019t currently supported in your country",
+    "not currently supported in your country",
+    "目前不支持你所在的地区", "目前不支持您所在的地区", "目前不支援你所在的地區", "目前不支援您所在的地區",
+)
 TARGET_DOMAINS = (PROBE_DOMAIN,)
 GOOGLE_SPOT_DOMAINS = ("accounts.google.com", "www.google.com")
+ENDPOINT_TEST_FILE = os.path.join(CONF_DIR, "endpoint-test.json")
+DEBUG_DIR = LOG_DIR
 
 MAX_BODY = 2 * 1024 * 1024
 
@@ -510,6 +531,7 @@ def load_conf():
         "ENDPOINT_SWITCH_ACTION": "restart",
         "RESTART_MIN_INTERVAL": 900,
         "RESTART_MAX_PER_DAY": 6,
+        "GEMINI_UNSUPPORTED_COUNTRIES": ["CHN", "RUS", "BLR", "IRN", "PRK", "CUB", "SYR", "HKG", "MAC", "MMR"],
     }
     if os.path.exists(CONF_FILE):
         with open(CONF_FILE, "r", encoding="utf-8", errors="ignore") as f:
@@ -528,6 +550,8 @@ def load_conf():
                         cfg[k] = int(v)
                     except ValueError:
                         pass
+                elif k == "GEMINI_UNSUPPORTED_COUNTRIES":
+                    cfg[k] = [x.upper() for x in re.split(r"[,\s]+", v) if x]
                 elif k == "ENDPOINT_SWITCH_ACTION":
                     if v.lower() in ("restart", "none"):
                         cfg[k] = v.lower()
@@ -591,6 +615,7 @@ def default_state():
         "quick_retries": 0,
         "endpoint_switched": {},
         "manual": "",
+        "flag_marker_ok": False,
     }
 
 
@@ -840,52 +865,106 @@ def classify_error(exc: Exception):
     return "NETWORK_ERROR"
 
 
-def classify_domain_response(domain: str, res: dict):
-    """
-    返回 (category, detail)。唯一标准:
-      跳转链(含最终 URL)中出现 https://aistudio.google.com/docs/available-regions => GEO_BLOCKED (unavailable)
-      其他一切情况 => AVAILABLE
-    """
-    for u in list(res.get("redirects") or []) + [res.get("final_url", "")]:
-        if is_region_block_url(u):
-            return "GEO_BLOCKED", "redirected_to_available_regions"
-    return "AVAILABLE", f"http_{res.get('status', 0)}_no_region_redirect"
+def _empty_evidence():
+    return {"ok": False, "error": "", "status": 0, "final_url": "", "redirects": 0, "size": 0,
+            "flag_true": False, "flag_false": False, "shell": False, "country": "", "phrase": False,
+            "login": False, "consent": False, "region_block": False}
 
 
-def probe_single_domain(domain: str, mark: int = 0, socks_port: int = 0, retries: int = 2):
-    url = PROBE_URL if domain == PROBE_DOMAIN else f"https://{domain}/"
-    attempts = 0
-    last_err = ""
-    while attempts <= retries:
-        attempts += 1
+def evidence_from_response(res: dict):
+    body = res.get("body", "") or ""
+    bl = body.lower()
+    final_url = res.get("final_url", "") or ""
+    m = COUNTRY_RE.search(body)
+    urls = list(res.get("redirects") or []) + [final_url]
+    return {
+        "ok": True, "error": "", "status": res.get("status", 0), "final_url": final_url,
+        "redirects": len(res.get("redirects") or []), "size": len(body),
+        "flag_true": FLAG_POS in bl, "flag_false": FLAG_NEG in bl,
+        "shell": ("wiz_global_data" in bl or "af_initdatacallback" in bl) and len(body) > 5000,
+        "country": m.group(1) if m else "",
+        "phrase": any(ph in bl for ph in UNSUPPORTED_PHRASES),
+        "login": "accounts.google.com" in final_url, "consent": "consent.google.com" in final_url,
+        "region_block": any(is_region_block_url(u) for u in urls),
+    }
+
+
+def fetch_evidence(url: str, mark: int = 0, socks_port: int = 0, retries: int = 1, need_body: bool = True, timeout: int = 15):
+    last = ""
+    for i in range(retries + 1):
         try:
-            res = http_fetch(url, mark=mark, socks_port=socks_port, timeout=12,
-                             need_body=False, stop_on_region_block=True)
-            cat, detail = classify_domain_response(domain, res)
-            return {
-                "domain": domain, "category": cat, "detail": detail,
-                "status": res["status"], "final_url": res["final_url"],
-                "dns_ips": res["dns_ips"], "attempts": attempts,
-            }
+            res = http_fetch(url, mark=mark, socks_port=socks_port, timeout=timeout, need_body=need_body,
+                             stop_on_region_block=(PROBE_DOMAIN in url))
+            return evidence_from_response(res)
         except Exception as exc:
-            last_err = f"{classify_error(exc)}:{str(exc)[:120]}"
-            if attempts <= retries:
-                time.sleep(5)
-    # 多次请求仍失败: 没有观察到"跳转到 available-regions", 按规则视为 available
-    return {
-        "domain": domain, "category": "AVAILABLE", "detail": f"probe_error_treated_available:{last_err}",
-        "status": 0, "final_url": "", "dns_ips": [], "attempts": attempts,
-    }
+            last = f"{classify_error(exc)}:{str(exc)[:100]}"
+            if i < retries:
+                time.sleep(3)
+    ev = _empty_evidence()
+    ev["error"] = last
+    return ev
 
 
-def probe_path(mode_label: str, mark: int = 0, socks_port: int = 0):
+def probe_gemini(mark: int = 0, socks_port: int = 0):
+    g = fetch_evidence(GEMINI_URL, mark, socks_port, retries=1)
+    if not g.get("country"):
+        for host in COUNTRY_FALLBACK_HOSTS:
+            e = fetch_evidence(f"https://{host}/", mark, socks_port, retries=0, timeout=12)
+            if e.get("country"):
+                g["country"] = e["country"]
+                g["country_src"] = host
+                break
+    a = fetch_evidence(PROBE_URL, mark, socks_port, retries=1, need_body=False, timeout=12)
+    return {"gemini": g, "aistudio": a}
+
+
+def note_marker(st, ev: dict):
+    """记录"本机确实观测到过正向标记": 之后才允许把'页面正常但没有正向标记'当作受限。"""
+    if st is not None and ev["gemini"].get("flag_true") and not st.get("flag_marker_ok"):
+        st["flag_marker_ok"] = True
+        LOG.info("已观测到 Gemini 网页版正向标记(45631641,null,true)，标记检测已校准")
+
+
+def judge_gemini(st, ev: dict):
+    """返回 (verdict, detail): GEO_BLOCKED(受限) / AVAILABLE(可用) / UNKNOWN(无决定性证据)"""
+    g, a = ev["gemini"], ev["aistudio"]
+    country = g.get("country", "")
+    reasons = []
+    if a.get("region_block"):
+        reasons.append("aistudio 被跳转到 available-regions")
+    if g.get("flag_false"):
+        reasons.append("网页版标记=false")
+    if country and country in CFG["GEMINI_UNSUPPORTED_COUNTRIES"]:
+        reasons.append(f"Google 识别的出口国家={country}(在不支持名单)")
+    if g.get("shell") and not g.get("flag_true") and not g.get("flag_false") and (st or {}).get("flag_marker_ok"):
+        reasons.append("网页版正常加载但无正向标记(标记已校准)")
+    if reasons:
+        return "GEO_BLOCKED", "; ".join(reasons)
+    if g.get("flag_true"):
+        return "AVAILABLE", "网页版标记=true" + (f", 出口国家={country}" if country else "")
+    return "UNKNOWN", "无决定性证据"
+
+
+def fmt_probe(p: dict):
+    ev = p.get("evidence")
+    if not ev:
+        return ""
+    g, a = ev.get("gemini", {}), ev.get("aistudio", {})
+    flag = "true" if g.get("flag_true") else ("false" if g.get("flag_false") else "无")
+    gerr = "" if g.get("ok", True) else f" 错误={g.get('error', '')}"
+    aerr = "" if a.get("ok", True) else f" 错误={a.get('error', '')}"
+    return (f"gemini[http={g.get('status', 0)} 标记={flag} 国家={g.get('country') or '?'} "
+            f"页面壳={'是' if g.get('shell') else '否'} 不支持文案={'是' if g.get('phrase') else '否'}{gerr}] "
+            f"aistudio[http={a.get('status', 0)} 跳转受限页={'是' if a.get('region_block') else '否'}{aerr}]")
+
+
+def probe_path(mode_label: str, mark: int = 0, socks_port: int = 0, st=None):
     egress_ip = get_egress_ip(mark=mark, socks_port=socks_port)
-    r = probe_single_domain(PROBE_DOMAIN, mark=mark, socks_port=socks_port, retries=2)
-    return {
-        "path": mode_label, "egress_ip": egress_ip,
-        "verdict": r["category"], "core_detail": r.get("detail", ""),
-        "aux_geo_blocked": [], "domains": {PROBE_DOMAIN: r},
-    }
+    ev = probe_gemini(mark=mark, socks_port=socks_port)
+    note_marker(st, ev)
+    verdict, detail = judge_gemini(st, ev)
+    return {"path": mode_label, "egress_ip": egress_ip, "verdict": verdict, "core_detail": detail,
+            "evidence": ev, "aux_geo_blocked": [], "domains": {}}
 
 
 EP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}:\d{1,5})\b")
@@ -982,22 +1061,21 @@ def rotate_endpoint(st: dict):
             continue
         new_ip = get_egress_ip(socks_port=CFG["PROXY_PORT"])
         ip_changed = bool(new_ip and new_ip != old_ip)
-        probe = probe_path("WARP_CANDIDATE", socks_port=CFG["PROXY_PORT"])
+        probe = probe_path("WARP_CANDIDATE", socks_port=CFG["PROXY_PORT"], st=st)
         st["last_warp_ip"] = new_ip
         st["last_warp_result"] = probe
         LOG.info(
-            "Endpoint=%s | 旧IP=%s -> 新IP=%s (变化=%s) | Gemini判定=%s",
-            cand, old_ip or "?", new_ip or "?", ip_changed, probe["verdict"],
+            "Endpoint=%s | 旧IP=%s -> 新IP=%s (变化=%s) | Gemini判定=%s(%s)",
+            cand, old_ip or "?", new_ip or "?", ip_changed, probe["verdict"], probe["core_detail"],
         )
-        # 判据为"没被跳转到 available-regions"; 但探测出错时也会被视为 available, 所以还要求 WARP 代理确实连通,
-        # 避免把"新 Endpoint 根本连不上"误当成成功(进而触发重启)
-        if probe["verdict"] == "AVAILABLE" and not check_warp_trace():
+        # 新 Endpoint 必须 WARP 代理真正连通, 且 Gemini 判定不再是受限(AVAILABLE 或 UNKNOWN)才算成功
+        if not check_warp_trace():
             LOG.warning("Endpoint %s 下 WARP SOCKS5 代理未真正连通，不视为成功", cand)
-        elif probe["verdict"] == "AVAILABLE":
+        elif probe["verdict"] != "GEO_BLOCKED":
             st["current_endpoint"] = cand
             st["verified_endpoint"] = cand
             st["endpoint_switched"] = {"from": old_ep, "to": cand, "at": now_iso()}
-            LOG.info("Endpoint %s 验证通过 (aistudio 未再跳转 available-regions)", cand)
+            LOG.info("Endpoint %s 验证通过: %s | %s", cand, probe["core_detail"], fmt_probe(probe))
             return True
         time.sleep(CFG["ENDPOINT_RETRY_SLEEP"])
 
@@ -1047,14 +1125,15 @@ def disable_gemini_warp():
 
 
 def verify_unmarked_connectivity():
-    res = {}
-    for d in TARGET_DOMAINS:
-        res[d] = probe_single_domain(d, mark=0, socks_port=0, retries=1)
+    """不带标记的请求(与普通应用相同路径): WARP 模式下应经 WARP, 直连模式下为本机出口。"""
+    ev = probe_gemini(mark=0, socks_port=0)
+    verdict, _ = judge_gemini({}, ev)
+    res = {"gemini.google.com": {"category": verdict}}
     non_warp = {}
     for d in GOOGLE_SPOT_DOMAINS:
         try:
             r = http_fetch(f"https://{d}/generate_204" if d == "www.google.com" else f"https://{d}/",
-                           mark=0, socks_port=0, max_redirects=2, timeout=8)
+                           mark=0, socks_port=0, max_redirects=2, timeout=8, need_body=False)
             non_warp[d] = r["status"]
         except Exception as e:
             non_warp[d] = str(e)
@@ -1201,17 +1280,17 @@ def switch_to_warp(st: dict, why: str):
     st["last_valid_mode"] = "WARP"
     st["direct_recover_streak"] = 0
     st["last_error"] = ""
-    w_probe = probe_path("WARP", socks_port=CFG["PROXY_PORT"])
+    w_probe = probe_path("WARP", socks_port=CFG["PROXY_PORT"], st=st)
     st["last_warp_ip"] = w_probe["egress_ip"]
     st["last_warp_result"] = w_probe
     e2e, non_warp = verify_unmarked_connectivity()
     LOG.info(
-        "已切换至 WARP | WARP_IP=%s | WARP出口判定=%s | 端到端(aistudio)=%s | Google抽检(经WARP)=%s",
-        w_probe["egress_ip"] or "?", w_probe["verdict"],
+        "已切换至 WARP | WARP_IP=%s | WARP出口判定=%s(%s) | %s | 端到端=%s | Google抽检(经WARP)=%s",
+        w_probe["egress_ip"] or "?", w_probe["verdict"], w_probe["core_detail"], fmt_probe(w_probe),
         {k: v["category"] for k, v in e2e.items()}, non_warp,
     )
     if w_probe["verdict"] == "GEO_BLOCKED":
-        LOG.warning("当前 WARP 出口同样被跳转到 available-regions，启动 Endpoint 自动轮换...")
+        LOG.warning("当前 WARP 出口同样受 Gemini 地区限制，启动 Endpoint 自动轮换...")
         if rotate_endpoint(st):
             post_endpoint_switch_action(st)
     return False
@@ -1244,7 +1323,7 @@ def run_check_round():
                 st["last_wait_seconds"] = ROUND_WAIT
                 st["next_check_at"] = now_iso(time.time() + ROUND_WAIT)
                 save_state(st, backup_first=False)
-                LOG.info("Gemini 已手动锁定为 DIRECT，跳过自动检测 (恢复自动: warp gemini-auto)")
+                LOG.info("Google 全系已手动锁定为 DIRECT，跳过自动检测 (恢复自动: warp google-auto)")
                 return ROUND_WAIT
             cur_mode = "WARP" if manual == "WARP" else st.get("last_valid_mode", "DIRECT")
             cur_ep = read_current_endpoint()
@@ -1255,22 +1334,40 @@ def run_check_round():
 
             if cur_mode == "DIRECT":
                 disable_gemini_warp()
-                d_probe = probe_path("DIRECT", mark=CFG["DIRECT_MARK"])
+                d_probe = probe_path("DIRECT", mark=CFG["DIRECT_MARK"], st=st)
                 st["last_direct_ip"] = d_probe["egress_ip"]
                 st["last_direct_result"] = d_probe
                 verdict = d_probe["verdict"]
-                LOG.info(
-                    "DIRECT 检测结果: IP=%s | 判定=%s(%s) | 最终URL=%s",
-                    d_probe["egress_ip"] or "?", verdict, d_probe.get("core_detail", ""),
-                    d_probe["domains"][PROBE_DOMAIN].get("final_url", ""),
-                )
-                if verdict == "GEO_BLOCKED":
-                    if switch_to_warp(st, "直连访问 aistudio.google.com 被跳转到 /docs/available-regions"):
+                LOG.info("DIRECT 检测结果: IP=%s | 判定=%s(%s) | %s", d_probe["egress_ip"] or "?", verdict,
+                         d_probe["core_detail"], fmt_probe(d_probe))
+
+                switch = verdict == "GEO_BLOCKED"
+                why = d_probe["core_detail"]
+                if not switch and verdict == "UNKNOWN":
+                    # 差分对照: 直连没有决定性证据时, 看 WARP 出口的同一页面
+                    if check_warp_trace():
+                        wd = probe_path("WARP_DIFF", socks_port=CFG["PROXY_PORT"], st=st)
+                        dg = d_probe["evidence"]["gemini"]
+                        wg = wd["evidence"]["gemini"]
+                        LOG.info("差分对照: 直连=%s | WARP出口=%s(%s) WARP_IP=%s | %s", verdict, wd["verdict"],
+                                 wd["core_detail"], wd["egress_ip"] or "?", fmt_probe(wd))
+                        if wd["verdict"] == "AVAILABLE":
+                            switch, why = True, "差分对照: 直连无正向证据而 WARP 出口 Gemini 可用"
+                        elif wd["verdict"] != "GEO_BLOCKED" and dg.get("phrase") and not wg.get("phrase"):
+                            switch, why = True, "差分对照: 直连页面出现\"不支持\"文案而 WARP 出口没有"
+                    else:
+                        LOG.warning("直连无决定性证据，差分对照需要 WARP 代理但暂不可用，稍后快速重试")
+                        quick = True
+
+                if switch:
+                    if switch_to_warp(st, why):
                         quick = True
                 else:
                     st["mode"] = "DIRECT"
                     st["last_valid_mode"] = "DIRECT"
-                    st["last_error"] = ""
+                    st["last_error"] = "" if verdict == "AVAILABLE" else f"direct_probe:{verdict}"
+                    if verdict == "UNKNOWN":
+                        LOG.warning("直连无法确认 Gemini 是否受限(无决定性证据)，保持 DIRECT。可用 warp gemini-debug 查看详情")
 
             else:
                 if check_warp_trace():
@@ -1286,14 +1383,11 @@ def run_check_round():
                     quick = True
                     LOG.warning(st["last_error"])
 
-                w_probe = probe_path("WARP", socks_port=CFG["PROXY_PORT"])
+                w_probe = probe_path("WARP", socks_port=CFG["PROXY_PORT"], st=st)
                 st["last_warp_ip"] = w_probe["egress_ip"]
                 st["last_warp_result"] = w_probe
-                LOG.info(
-                    "WARP 出口检测: IP=%s | 判定=%s(%s) | 最终URL=%s",
-                    w_probe["egress_ip"] or "?", w_probe["verdict"], w_probe.get("core_detail", ""),
-                    w_probe["domains"][PROBE_DOMAIN].get("final_url", ""),
-                )
+                LOG.info("WARP 出口检测: IP=%s | 判定=%s(%s) | %s", w_probe["egress_ip"] or "?", w_probe["verdict"],
+                         w_probe["core_detail"], fmt_probe(w_probe))
                 if w_probe["verdict"] == "GEO_BLOCKED":
                     st["mode"] = "SWITCHING"
                     save_state(st, backup_first=True)
@@ -1302,18 +1396,15 @@ def run_check_round():
                     if rotated:
                         post_endpoint_switch_action(st)
 
-                d_probe = probe_path("DIRECT_BYPASS", mark=CFG["DIRECT_MARK"])
+                d_probe = probe_path("DIRECT_BYPASS", mark=CFG["DIRECT_MARK"], st=st)
                 st["last_direct_ip"] = d_probe["egress_ip"]
                 st["last_direct_result"] = d_probe
                 d_verdict = d_probe["verdict"]
-                LOG.info(
-                    "独立直连旁路检测(SO_MARK): IP=%s | 判定=%s(%s) | 最终URL=%s",
-                    d_probe["egress_ip"] or "?", d_verdict, d_probe.get("core_detail", ""),
-                    d_probe["domains"][PROBE_DOMAIN].get("final_url", ""),
-                )
+                LOG.info("独立直连旁路检测(SO_MARK): IP=%s | 判定=%s(%s) | %s", d_probe["egress_ip"] or "?",
+                         d_verdict, d_probe["core_detail"], fmt_probe(d_probe))
 
                 if manual:
-                    LOG.info("Gemini 已手动锁定为 WARP，跳过直连恢复判定 (恢复自动: warp gemini-auto)")
+                    LOG.info("Google 全系已手动锁定为 WARP，跳过直连恢复判定 (恢复自动: warp google-auto)")
                 elif d_verdict == "AVAILABLE":
                     if st.get("last_direct_ok_round", 0) != rid:
                         st["direct_recover_streak"] = int(st.get("direct_recover_streak", 0)) + 1
@@ -1330,12 +1421,12 @@ def run_check_round():
                         st["direct_recover_streak"] = 0
                         st["last_error"] = ""
                         LOG.info(
-                            "直连连续两次独立确认恢复，已关闭 Google 全系 WARP 分流回归 DIRECT (全局 WARP 与 extra.list 保持运行) | 验证=%s | Google抽检(直连)=%s",
+                            "直连连续两次独立确认恢复(有正向证据)，已关闭 Google 全系 WARP 分流回归 DIRECT (全局 WARP 与 extra.list 保持运行) | 验证=%s | Google抽检(直连)=%s",
                             {k: v["category"] for k, v in e2e.items()}, non_warp,
                         )
                 else:
                     if st.get("direct_recover_streak", 0) != 0:
-                        LOG.info("直连仍被跳转到 available-regions，连续成功计数归零，保持 WARP")
+                        LOG.info("直连未出现正向证据(%s)，连续成功计数归零，保持 WARP", d_verdict)
                     st["direct_recover_streak"] = 0
 
             wait_sec, was_quick = compute_wait(st, quick)
@@ -1452,11 +1543,23 @@ def cmd_mode_label():
 
 
 # ================= 手动选择 Endpoint =================
+def load_endpoint_tests():
+    try:
+        with open(ENDPOINT_TEST_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("results", {}), data.get("tested_at", "")
+    except Exception:
+        return {}, ""
+
+
 def cmd_endpoints():
     cur = read_current_endpoint()
+    tests, tested_at = load_endpoint_tests()
     print(f"CURRENT|{cur}")
     for i, ep in enumerate(load_candidate_endpoints(), 1):
-        print(f"{i}|{ep}|{1 if ep == cur else 0}")
+        r = tests.get(ep, {})
+        print(f"{i}|{ep}|{1 if ep == cur else 0}|{r.get('status', '')}|{r.get('ip', '')}|{r.get('country', '')}")
+    print(f"TESTED|{tested_at}")
 
 
 def cmd_set_endpoint(ep: str):
@@ -1484,49 +1587,130 @@ def cmd_set_endpoint(ep: str):
             print(f"已回滚，当前 Endpoint = {st['current_endpoint']}")
             return 1
         new_ip = get_egress_ip(socks_port=CFG["PROXY_PORT"])
-        probe = probe_path("WARP_MANUAL", socks_port=CFG["PROXY_PORT"])
+        probe = probe_path("WARP_MANUAL", socks_port=CFG["PROXY_PORT"], st=st)
         st["current_endpoint"] = ep
         st["last_warp_ip"] = new_ip
         st["last_warp_result"] = probe
         if probe["verdict"] == "AVAILABLE":
             st["verified_endpoint"] = ep
         save_state(st, backup_first=False)
-        LOG.info("手动切换 Endpoint: %s -> %s | WARP_IP %s -> %s | aistudio 判定=%s", old, ep, old_ip or "?", new_ip or "?", probe["verdict"])
+        LOG.info("手动切换 Endpoint: %s -> %s | WARP_IP %s -> %s | Gemini判定=%s(%s)", old, ep, old_ip or "?", new_ip or "?",
+                 probe["verdict"], probe["core_detail"])
         print(f"✓ 已切换并连通: Endpoint={ep}  WARP 出口 IP={new_ip or '?'}")
         if probe["verdict"] == "GEO_BLOCKED":
-            print("! 该 Endpoint 下访问 aistudio.google.com 仍被跳转到 /docs/available-regions (Gemini 受限)。")
-            print("  若 Gemini 处于 WARP 模式, 下一轮自动检测会据此轮换到其他 Endpoint。")
+            print(f"! 该 Endpoint 下 Gemini 仍受限: {probe['core_detail']}")
+            print("  若 Google 处于 WARP 模式, 下一轮自动检测会据此轮换到其他 Endpoint。")
+        elif probe["verdict"] == "AVAILABLE":
+            print(f"  Gemini 判定可用: {probe['core_detail']}")
         else:
-            print("  aistudio.google.com 未被跳转到 available-regions (判定可用)。")
+            print("  Gemini 无法确认(无决定性证据), 可用 warp gemini-debug 查看详情。")
         return 0
     finally:
         lf.close()
 
 
-def _dbg_one(label: str, **kw):
+def _test_one_endpoint(ep: str, st: dict):
+    if not (set_warp_endpoint(ep) and reconnect_warp()):
+        return {"status": "fail", "detail": "设置或重连失败", "ip": "", "country": "", "at": now_iso()}
+    if not check_warp_trace():
+        return {"status": "fail", "detail": "WARP 代理未连通", "ip": "", "country": "", "at": now_iso()}
+    ip = get_egress_ip(socks_port=CFG["PROXY_PORT"])
+    p = probe_path("WARP_TEST", socks_port=CFG["PROXY_PORT"], st=st)
+    status = {"AVAILABLE": "ok", "UNKNOWN": "unknown", "GEO_BLOCKED": "blocked"}[p["verdict"]]
+    return {"status": status, "detail": p["core_detail"], "ip": ip,
+            "country": p["evidence"]["gemini"].get("country", ""), "at": now_iso()}
+
+
+STATUS_TEXT = {"ok": "✓ 可用", "unknown": "? 已连通,Gemini 无法确认", "blocked": "✗ Gemini 受限", "fail": "✗ 连不上"}
+
+
+def cmd_test_endpoints():
+    cands = load_candidate_endpoints()
+    if not cands:
+        print("候选清单为空")
+        return 1
+    lf = acquire_state_lock()
+    if lf is None:
+        return 1
     try:
-        res = http_fetch(PROBE_URL, timeout=15, need_body=False, stop_on_region_block=True, **kw)
+        st = load_state()
+        orig = read_current_endpoint()
+        print(f"将逐个测试 {len(cands)} 个候选 Endpoint (当前: {orig})。")
+        print("测试期间 WARP 会反复断开重连, Google 流量可能短暂中断; 测完自动恢复原 Endpoint。\n")
+        results = {}
+        for i, ep in enumerate(cands, 1):
+            print(f"[{i}/{len(cands)}] {ep} ...", flush=True)
+            r = _test_one_endpoint(ep, st)
+            results[ep] = r
+            extra = f"  出口IP={r['ip'] or '?'} 国家={r['country'] or '?'}" if r["status"] != "fail" else ""
+            print(f"      => {STATUS_TEXT[r['status']]}  ({r['detail']}){extra}", flush=True)
+        print(f"\n恢复原 Endpoint: {orig} ...")
+        if not (set_warp_endpoint(orig) and reconnect_warp()):
+            set_warp_endpoint("default")
+            reconnect_warp()
+        st["current_endpoint"] = read_current_endpoint()
+        save_state(st, backup_first=False)
+        os.makedirs(CONF_DIR, exist_ok=True)
+        with open(ENDPOINT_TEST_FILE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"tested_at": now_iso(), "results": results}, f, ensure_ascii=False, indent=2)
+        os.replace(ENDPOINT_TEST_FILE + ".tmp", ENDPOINT_TEST_FILE)
+        good = [ep for ep, r in results.items() if r["status"] == "ok"]
+        maybe = [ep for ep, r in results.items() if r["status"] == "unknown"]
+        print(f"\n测试完成: 可用 {len(good)} 个" + (f" ({', '.join(good)})" if good else "") +
+              (f"; 已连通但无法确认 {len(maybe)} 个" if maybe else ""))
+        print("可在 warp 菜单第 11 项中查看标记并选择切换。")
+        LOG.info("Endpoint 逐个测试完成: %s", {ep: r["status"] for ep, r in results.items()})
+        return 0
+    finally:
+        lf.close()
+
+
+def _dbg_path(label: str, **kw):
+    ip = get_egress_ip(**kw) or "?"
+    print(f"\n[{label}] 出口 IP: {ip}")
+    ev = probe_gemini(**kw)
+    g, a = ev["gemini"], ev["aistudio"]
+    print(f"  gemini.google.com: ok={g.get('ok')} http={g['status']} 最终URL={g['final_url'][:90]} 正文={g['size']} 字节"
+          + (f" 错误={g['error']}" if not g.get("ok") else ""))
+    print(f"      正向标记(45631641,null,true)={g['flag_true']}  负向标记(...false)={g['flag_false']}  页面壳={g['shell']}")
+    print(f"      Google 识别出口国家={g.get('country') or '?'}" + (f" (取自 {g['country_src']})" if g.get("country_src") else "")
+          + f"  命中不支持名单={g.get('country', '') in CFG['GEMINI_UNSUPPORTED_COUNTRIES']}")
+    print(f"      页面含\"不支持\"文案={g['phrase']}  登录跳转={g['login']}  同意页={g['consent']}")
+    print(f"  aistudio.google.com: ok={a.get('ok')} http={a['status']} 最终URL={a['final_url'][:90]}  跳转到 available-regions={a['region_block']}"
+          + (f" 错误={a['error']}" if not a.get("ok") else ""))
+    verdict, detail = judge_gemini(load_state(), ev)
+    print(f"  => 判定: {verdict}  ({detail})")
+    # 保存原始页面, 便于人工核对(用 grep 搜索标记/文案)
+    try:
+        res = http_fetch(GEMINI_URL, timeout=15, need_body=True, **kw)
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        fn = os.path.join(DEBUG_DIR, f"debug-gemini-{label.split()[0].lower()}.html")
+        with open(fn, "w", encoding="utf-8") as f:
+            f.write(res["body"])
+        print(f"  原始页面已保存: {fn}  (可用 grep -o '45631641,null,[a-z]*' 或 grep -io 'supported in your' 核对)")
     except Exception as exc:
-        print(f"  [{label}] 请求失败: {type(exc).__name__}: {exc}")
-        print("      判定=AVAILABLE (未观察到跳转到 available-regions, 按规则视为可用)")
-        return
-    cat, detail = classify_domain_response(PROBE_DOMAIN, res)
-    print(f"  [{label}] HTTP={res['status']}  最终URL={res['final_url']}")
-    if res["redirects"]:
-        print("      跳转链: " + " -> ".join(res["redirects"]))
-    print(f"      判定={cat} ({detail})")
+        print(f"  保存原始页面失败: {exc}")
+    return verdict
 
 
 def cmd_debug():
-    print("== Gemini 诊断 (唯一判据: 访问 https://aistudio.google.com/ 是否被跳转到 /docs/available-regions) ==")
+    print("== Gemini 地区限制诊断 (多信号: 网页版标记 / Google 识别的出口国家 / aistudio 跳转 / 直连-WARP 差分) ==")
     st = load_state()
-    print(f"当前状态: mode={st.get('mode')} last_valid_mode={st.get('last_valid_mode')} endpoint={st.get('current_endpoint')}")
-    print(f"配置: ENDPOINT_SWITCH_ACTION={CFG['ENDPOINT_SWITCH_ACTION']}")
-    print(f"\n[直连 (SO_MARK 旁路)] 出口 IP: {get_egress_ip(mark=CFG['DIRECT_MARK']) or '?'}")
-    _dbg_one("DIRECT", mark=CFG["DIRECT_MARK"])
-    print(f"\n[WARP SOCKS5 127.0.0.1:{CFG['PROXY_PORT']}] 代理可用: {check_warp_trace()}  出口 IP: {get_egress_ip(socks_port=CFG['PROXY_PORT']) or '?'}")
-    _dbg_one("WARP", socks_port=CFG["PROXY_PORT"])
-    print("\n判读: DIRECT 为 GEO_BLOCKED => 下一轮检测会自动切 WARP; 也可立即手动切换: warp google-on  (切回直连: warp google-off)")
+    print(f"当前状态: mode={st.get('mode')} last_valid_mode={st.get('last_valid_mode')} manual={st.get('manual') or '无'} "
+          f"endpoint={st.get('current_endpoint')} 标记已校准={st.get('flag_marker_ok')}")
+    print(f"不支持国家名单: {','.join(CFG['GEMINI_UNSUPPORTED_COUNTRIES'])}")
+    dv = _dbg_path("DIRECT (SO_MARK 旁路)", mark=CFG["DIRECT_MARK"])
+    print(f"\nWARP SOCKS5 127.0.0.1:{CFG['PROXY_PORT']} 代理可用: {check_warp_trace()}")
+    wv = _dbg_path("WARP (SOCKS5)", socks_port=CFG["PROXY_PORT"])
+    print(f"\n汇总: 直连={dv}  WARP={wv}")
+    if dv == "UNKNOWN" and wv == "AVAILABLE":
+        print("=> 直连无证据而 WARP 可用: 守护进程下一轮会按\"差分对照\"切到 WARP; 也可立即手动切换: warp google-on")
+    elif dv == "GEO_BLOCKED":
+        print("=> 直连受限: 守护进程下一轮会自动切到 WARP; 也可立即手动切换: warp google-on")
+    elif dv == "AVAILABLE":
+        print("=> 直连可用。")
+    else:
+        print("=> 直连无法判定且 WARP 也无正向证据: 请把本输出连同 debug-gemini-*.html 里的关键字发给我进一步分析。")
 
 
 if __name__ == "__main__":
@@ -1554,6 +1738,8 @@ if __name__ == "__main__":
         cmd_restart_status()
     elif sub == "endpoints":
         cmd_endpoints()
+    elif sub == "test-endpoints":
+        sys.exit(cmd_test_endpoints())
     elif sub == "set-endpoint":
         sys.exit(cmd_set_endpoint(sys.argv[2] if len(sys.argv) > 2 else ""))
     else:
@@ -1568,7 +1754,7 @@ write_engine() {
     write_python_modules
     cat > "$ENGINE" << 'ENGINE_EOF'
 #!/usr/bin/env bash
-# WARP-GOOGLE-ENGINE v2.5
+# WARP-GOOGLE-ENGINE v2.6
 # extra.list 非 Google 分流走 WARP_GOOGLE + redsocks(12345) + WARP_GOOGLE_X6(IPv6回落)
 # Google 系(WARP 模式下全部走 WARP)由 gemini_mgr.py + sni_proxy.py 动态管理
 
@@ -2141,7 +2327,7 @@ cmd_autostart() {
 }
 
 cmd_update() {
-    say "${YELLOW}! v2.5 中 Google 系由动态状态机统一管理(WARP 模式下全部走 WARP)，google.list/google6.list 不再用于路由。${NC}"
+    say "${YELLOW}! v2.6 中 Google 系由动态状态机统一管理(WARP 模式下全部走 WARP)，google.list/google6.list 不再用于路由。${NC}"
     return 0
 }
 
@@ -2220,7 +2406,7 @@ cmd_uninstall() {
 
 usage() {
     cat << EOF
-WARP 管理工具 v2.5
+WARP 管理工具 v2.6
 
 用法: warp <命令>
 
@@ -2232,7 +2418,7 @@ WARP 管理工具 v2.5
   ip             对比直连 IP 与 WARP IP
   gemini-status  查看 Gemini 状态机 JSON 详情
   gemini-check   立即执行一轮带锁的 Gemini 健康检测
-  gemini-debug   诊断: 分别经"直连"和"WARP"访问 aistudio.google.com, 打印跳转链与判定
+  gemini-debug   诊断: 分别经"直连"和"WARP"检测 Gemini(网页版标记/出口国家/aistudio 跳转), 并保存原始页面
   google-on      手动切换为 WARP 模式: Google 系全部走 WARP (锁定, 不再被自动检测改回)   [别名 gemini-on]
   google-off     手动切换为 直连模式 (锁定, 不再被自动检测改成 WARP)                    [别名 gemini-off]
   google-auto    取消手动锁定, 恢复自动检测切换                                         [别名 gemini-auto]
@@ -2240,6 +2426,7 @@ WARP 管理工具 v2.5
   google-ranges  显示/刷新 Google 官方 IP 段(goog.json 缓存 7 天)
   endpoints      列出候选 Endpoint (来自 endpoints.list) 并标出当前使用的
   endpoint-set   手动切换 Endpoint: warp endpoint-set <IP:Port|default>
+  endpoint-test  逐个自动测试全部候选 Endpoint(连通性/出口 IP/国家/Gemini 是否受限), 结果显示在菜单第 11 项
   restart-warp   重启 WARP 相关服务 (warp-svc / redsocks / sni / 检测守护)
   restart-status 查看 Endpoint 自动切换后的动作及防循环保护状态
   gemini-logs    实时查看 Gemini 检测日志 (保留 7 天)
@@ -2280,6 +2467,7 @@ case "${1:-}" in
     gemini-mode|google-mode)   python3 "$LIB_DIR/gemini_mgr.py" mode-label ;;
     endpoints)         python3 "$LIB_DIR/gemini_mgr.py" endpoints ;;
     endpoint-set)      python3 "$LIB_DIR/gemini_mgr.py" set-endpoint "${2:-}" ;;
+    endpoint-test)     python3 "$LIB_DIR/gemini_mgr.py" test-endpoints ;;
     restart-warp)      cmd_restart_warp ;;
     restart-status)    python3 "$LIB_DIR/gemini_mgr.py" restart-status ;;
     gemini-logs)       tail -n 100 -f "$LOG_DIR/gemini.log" ;;
@@ -2301,7 +2489,7 @@ conf_keep() {
 write_config() {
     mkdir -p "$CONF_DIR" "$LOG_DIR"
     # 升级安装时保留用户已修改过的可调参数
-    local c_min c_max c_tries c_sleep c_retry c_qr c_bw c_act c_rmin c_rmax c_v6
+    local c_min c_max c_tries c_sleep c_retry c_qr c_bw c_act c_rmin c_rmax c_v6 c_unsup
     c_min=$(conf_keep MIN_INTERVAL 1800);            c_max=$(conf_keep MAX_INTERVAL 3600)
     c_tries=$(conf_keep MAX_ENDPOINT_TRIES 5);       c_sleep=$(conf_keep ENDPOINT_RETRY_SLEEP 5)
     c_retry=$(conf_keep RETRY_INTERVAL 120)
@@ -2310,6 +2498,7 @@ write_config() {
     [ "$c_act" = restart ] || [ "$c_act" = none ] || c_act=restart    # 旧版的 reboot 一律迁移为 restart
     c_rmin=$(conf_keep RESTART_MIN_INTERVAL 900);    c_rmax=$(conf_keep RESTART_MAX_PER_DAY 6)
     c_v6=$(conf_keep BLOCK_IPV6 1)
+    c_unsup=$(conf_keep GEMINI_UNSUPPORTED_COUNTRIES CHN,RUS,BLR,IRN,PRK,CUB,SYR,HKG,MAC,MMR)
     # 移除可能与 Python TimedRotatingFileHandler 冲突的外部 logrotate 规则
     rm -f /etc/logrotate.d/warp-google
 
@@ -2329,6 +2518,10 @@ RETRY_INTERVAL=$c_retry
 MAX_QUICK_RETRIES=$c_qr
 # 开机后等待 WARP 代理就绪的最长秒数
 BOOT_WAIT_PROXY=$c_bw
+# --- Gemini 地区判定 ---
+# 页面中 Google 识别的出口国家(ISO3)落在此名单即判定受限(逗号分隔)。
+# 网页版不支持: CHN RUS BLR IRN PRK CUB SYR; AI Studio/API 另不支持 HKG MAC MMR (你同时使用两者, 故合并)。
+GEMINI_UNSUPPORTED_COUNTRIES=$c_unsup
 # --- Endpoint 轮换 ---
 MAX_ENDPOINT_TRIES=$c_tries
 ENDPOINT_RETRY_SLEEP=$c_sleep
@@ -2730,28 +2923,42 @@ menu_gemini() {
 
 menu_endpoint() {
     [ -x "$ENGINE" ] || { err "尚未安装"; return; }
-    local c i idx ep isc mark cur
+    local c i idx ep isc st ip cc mark cur tested line label
     local -a lines eps
     while true; do
         mapfile -t lines < <("$ENGINE" endpoints 2>/dev/null)
         cur="${lines[0]#CURRENT|}"
+        tested=""
         eps=()
         echo -e "${YELLOW}当前 Endpoint: ${cur:-?}${NC}  (候选清单: $CONF_DIR/endpoints.list)"
         for ((i = 1; i < ${#lines[@]}; i++)); do
-            IFS='|' read -r idx ep isc <<< "${lines[$i]}"
+            line="${lines[$i]}"
+            if [[ "$line" == TESTED\|* ]]; then tested="${line#TESTED|}"; continue; fi
+            IFS='|' read -r idx ep isc st ip cc <<< "$line"
             eps+=("$ep")
             mark=""; [ "$isc" = 1 ] && mark="  ${GREEN}← 当前${NC}"
+            case "$st" in
+                ok)      label="  ${GREEN}✓ 可用${NC} (出口 ${ip:-?} / ${cc:-?})" ;;
+                unknown) label="  ${YELLOW}? 已连通, Gemini 无法确认${NC} (出口 ${ip:-?} / ${cc:-?})" ;;
+                blocked) label="  ${RED}✗ Gemini 受限${NC} (出口 ${ip:-?} / ${cc:-?})" ;;
+                fail)    label="  ${RED}✗ 连不上${NC}" ;;
+                *)       label="" ;;
+            esac
             if [ "$ep" = default ]; then
-                echo -e "  ${GREEN}${idx}.${NC} default (Cloudflare 默认 Endpoint)${mark}"
+                echo -e "  ${GREEN}${idx}.${NC} default (Cloudflare 默认 Endpoint)${mark}${label}"
             else
-                echo -e "  ${GREEN}${idx}.${NC} ${ep}${mark}"
+                echo -e "  ${GREEN}${idx}.${NC} ${ep}${mark}${label}"
             fi
         done
+        echo -e "  ${GREEN}t.${NC} 逐个自动测试全部候选并标出可用的 (较慢, 期间 WARP 会短暂中断)"
+        [ -n "$tested" ] && echo -e "     上次测试时间: ${tested}"
         echo -e "  ${GREEN}0.${NC} 返回\n"
-        read -r -p "请选择要切换到的 Endpoint [0-${#eps[@]}]: " c < /dev/tty || return
+        read -r -p "请选择要切换到的 Endpoint [0-${#eps[@]} / t]: " c < /dev/tty || return
         echo
         if [ "$c" = 0 ]; then return; fi
-        if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "${#eps[@]}" ]; then
+        if [ "$c" = t ] || [ "$c" = T ]; then
+            "$ENGINE" endpoint-test
+        elif [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le "${#eps[@]}" ]; then
             "$ENGINE" endpoint-set "${eps[$((c - 1))]}"
         else
             err "无效选项"
@@ -2764,7 +2971,7 @@ show_menu() {
     local choice
     while true; do
         echo -e "${YELLOW}请选择操作:${NC}\n"
-        echo -e "  ${GREEN}1.${NC} 安装 / 增量升级 WARP (v2.5 稳定版)"
+        echo -e "  ${GREEN}1.${NC} 安装 / 增量升级 WARP (v2.6 稳定版)"
         echo -e "  ${GREEN}2.${NC} 卸载 WARP"
         echo -e "  ${GREEN}3.${NC} 查看状态 / 测试"
         echo -e "  ${GREEN}4.${NC} 重启服务"
